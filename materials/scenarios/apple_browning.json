@@ -1,0 +1,23 @@
+{
+  "id": "apple_browning_001",
+  "title": "切开的苹果为什么会变色",
+  "grade": "初中",
+  "phenomenon": "一个苹果刚切开时果肉颜色较浅，放置一段时间后，切面会逐渐变成黄褐色。",
+  "student_task": "请写出你看到这个现象后联想到的科学概念或科学知识。想到多少写多少，也可以从不同角度思考。",
+  "logic_chain_task": "请把你认为与苹果变色有关的条件、过程和结果，用箭头连接成一条逻辑链。",
+  "logic_chain_instruction": "每个箭头都应该表示前一步和后一步之间存在一定联系。请尽量说明这个变化是怎样发生的。",
+  "logic_chain_example_format": "条件A → 过程B → 变化C → 结果D",
+  "minimum_steps": 3,
+  "maximum_steps": 10,
+  "question_task": "请根据这个现象，提出一个你真正感兴趣的科学问题。",
+  "question_requirements": [
+    "与苹果变色现象相关",
+    "尽量具体",
+    "可以通过实验、观察或比较获得答案",
+    "具有一定探索空间"
+  ],
+  "question_instruction": "请先独立提出一个问题，系统不会直接提供标准问题。",
+  "training_dimension": "divergent_thinking",
+  "estimated_minutes": 8,
+  "status": "prototype"
+}
