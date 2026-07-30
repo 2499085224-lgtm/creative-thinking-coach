@@ -1,0 +1,46 @@
+﻿python : 2026-07-30 21:06:05.271 WARNING streamlit.runtime.scriptrunner_utils.script_run_context: Thread 'MainThread': 
+missing ScriptRunContext! This warning can be ignored when running in bare mode.
+At line:15 char:5595
++ ... ripts\Activate.ps1; python -m unittest discover -s tests 2>&1 | Out-F ...
++                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (2026-07-30 21:0...g in bare mode.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+.2026-07-30 21:06:05.983 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bar
+e mode.
+.2026-07-30 21:06:06.312 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bar
+e mode.
+.2026-07-30 21:06:06.633 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bar
+e mode.
+.2026-07-30 21:06:06.823 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bar
+e mode.
+2026-07-30 21:06:06.943 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare
+ mode.
+2026-07-30 21:06:06.943 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare
+ mode.
+2026-07-30 21:06:06.943 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare
+ mode.
+2026-07-30 21:06:06.943 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare
+ mode.
+.2026-07-30 21:06:06.996 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bar
+e mode.
+2026-07-30 21:06:07.117 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare
+ mode.
+2026-07-30 21:06:07.117 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare
+ mode.
+.2026-07-30 21:06:07.292 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bar
+e mode.
+.2026-07-30 21:06:07.452 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bar
+e mode.
+.2026-07-30 21:06:07.716 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bar
+e mode.
+.2026-07-30 21:06:07.863 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bar
+e mode.
+.2026-07-30 21:06:08.083 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bar
+e mode.
+.......................................................................................................................
+....................
+----------------------------------------------------------------------
+Ran 149 tests in 3.128s
+
+OK

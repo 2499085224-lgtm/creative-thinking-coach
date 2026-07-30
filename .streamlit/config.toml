@@ -1,0 +1,14 @@
+# Streamlit 配置。
+# 注意：端口和监听地址由 Railway 启动命令中的 --server.port 和 --server.address 覆盖，
+# 此处不写死端口，避免与 Railway 提供的 PORT 环境变量冲突。
+
+[server]
+headless = true
+enableXsrfProtection = true
+maxUploadSize = 5
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
