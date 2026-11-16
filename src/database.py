@@ -33,7 +33,16 @@ else:
 _STUDENT_CODE_RE = re.compile(r"^[A-Z0-9_-]{3,30}$")
 
 _MODULES = frozenset({"divergent", "logic", "question", "transfer"})
-_STAGES = frozenset({"initial", "revision", "final"})
+_STAGES = frozenset(
+    {
+        "initial",
+        "revision",
+        "final",
+        "concept",
+        "logic",
+        "question",
+    }
+)
 _SESSION_STATUSES = frozenset({"in_progress", "completed", "abandoned"})
 EVENT_TYPES = frozenset(
     {
@@ -97,6 +106,10 @@ class SessionProgress:
     transfer_completed: bool
     started_at: str
     completed_at: str | None
+    transfer_concept: str = ""
+    transfer_logic: str = ""
+    transfer_question: str = ""
+    transfer_stage: str = ""
 
 
 @dataclass(frozen=True)
@@ -114,6 +127,9 @@ class ExportRow:
     revised_logic_chain: str
     initial_question: str
     revised_question: str
+    transfer_concept_answer: str
+    transfer_logic_answer: str
+    transfer_question_answer: str
     transfer_completed: bool
     app_version: str
 
@@ -534,6 +550,9 @@ class TrainingDatabase:
         logic_revised_chain = ""
         question_initial = ""
         question_revised = ""
+        transfer_concept = ""
+        transfer_logic = ""
+        transfer_question = ""
 
         for r in responses:
             mod = r["module"]
@@ -551,6 +570,34 @@ class TrainingDatabase:
                 question_initial = text
             elif mod == "question" and stage == "revision":
                 question_revised = text
+            elif mod == "transfer" and stage == "concept":
+                transfer_concept = text
+            elif mod == "transfer" and stage == "logic":
+                transfer_logic = text
+            elif mod == "transfer" and stage == "question":
+                transfer_question = text
+
+        if transfer_row is not None:
+            transfer_concept = (
+                transfer_concept or transfer_row["concept_answer"]
+            )
+            transfer_logic = transfer_logic or transfer_row["logic_answer"]
+            transfer_question = (
+                transfer_question or transfer_row["question_answer"]
+            )
+
+        transfer_stage_row = conn.execute(
+            "SELECT stage FROM training_events "
+            "WHERE session_id = ? AND module = 'transfer' "
+            "AND event_type = 'stage_enter' "
+            "ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        transfer_stage = (
+            transfer_stage_row["stage"]
+            if transfer_stage_row is not None
+            else ""
+        )
 
         initial_analysis_json = ""
         revision_analysis_json = ""
@@ -586,6 +633,11 @@ class TrainingDatabase:
             logic_revised_chain=logic_revised_chain,
             question_initial=question_initial,
             question_revised=question_revised,
+            transfer_concept=transfer_concept,
+            transfer_logic=transfer_logic,
+            transfer_question=transfer_question,
+            transfer_stage=transfer_stage,
+            transfer_completed=bool(session_row["transfer_completed"]),
         )
 
         return SessionProgress(
@@ -610,6 +662,10 @@ class TrainingDatabase:
             transfer_completed=bool(session_row["transfer_completed"]),
             started_at=session_row["started_at"],
             completed_at=session_row["completed_at"],
+            transfer_concept=transfer_concept,
+            transfer_logic=transfer_logic,
+            transfer_question=transfer_question,
+            transfer_stage=transfer_stage,
         )
 
     @staticmethod
@@ -621,7 +677,26 @@ class TrainingDatabase:
         logic_revised_chain: str,
         question_initial: str,
         question_revised: str,
+        transfer_concept: str = "",
+        transfer_logic: str = "",
+        transfer_question: str = "",
+        transfer_stage: str = "",
+        transfer_completed: bool = False,
     ) -> str:
+        if transfer_completed:
+            return "transfer_complete"
+        if transfer_question:
+            return "transfer_question"
+        if transfer_logic:
+            return "transfer_question"
+        if transfer_concept:
+            return "transfer_logic"
+        if transfer_stage == "question":
+            return "transfer_question"
+        if transfer_stage == "logic":
+            return "transfer_logic"
+        if transfer_stage == "concept":
+            return "transfer_concept"
         if question_revised:
             return "summary"
         if question_initial:
@@ -1231,6 +1306,9 @@ class TrainingDatabase:
                 revised_logic = ""
                 initial_question = ""
                 revised_question = ""
+                transfer_concept = ""
+                transfer_logic = ""
+                transfer_question = ""
                 for r in responses:
                     mod = r["module"]
                     stage = r["stage"]
@@ -1247,6 +1325,31 @@ class TrainingDatabase:
                         initial_question = text
                     elif mod == "question" and stage == "revision":
                         revised_question = text
+                    elif mod == "transfer" and stage == "concept":
+                        transfer_concept = text
+                    elif mod == "transfer" and stage == "logic":
+                        transfer_logic = text
+                    elif mod == "transfer" and stage == "question":
+                        transfer_question = text
+
+                if not (transfer_concept and transfer_logic and transfer_question):
+                    transfer_row = conn.execute(
+                        "SELECT * FROM transfer_records "
+                        "WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                        (s["id"],),
+                    ).fetchone()
+                    if transfer_row is not None:
+                        transfer_concept = (
+                            transfer_concept
+                            or transfer_row["concept_answer"]
+                        )
+                        transfer_logic = (
+                            transfer_logic or transfer_row["logic_answer"]
+                        )
+                        transfer_question = (
+                            transfer_question
+                            or transfer_row["question_answer"]
+                        )
 
                 rows.append(
                     ExportRow(
@@ -1263,6 +1366,9 @@ class TrainingDatabase:
                         revised_logic_chain=revised_logic,
                         initial_question=initial_question,
                         revised_question=revised_question,
+                        transfer_concept_answer=transfer_concept,
+                        transfer_logic_answer=transfer_logic,
+                        transfer_question_answer=transfer_question,
                         transfer_completed=bool(s["transfer_completed"]),
                         app_version=s["app_version"],
                     )
@@ -1288,6 +1394,9 @@ class TrainingDatabase:
             "revised_logic_chain",
             "initial_question",
             "revised_question",
+            "transfer_concept_answer",
+            "transfer_logic_answer",
+            "transfer_question_answer",
             "transfer_completed",
             "app_version",
         ]
@@ -1309,6 +1418,9 @@ class TrainingDatabase:
                     "revised_logic_chain": row.revised_logic_chain,
                     "initial_question": row.initial_question,
                     "revised_question": row.revised_question,
+                    "transfer_concept_answer": row.transfer_concept_answer,
+                    "transfer_logic_answer": row.transfer_logic_answer,
+                    "transfer_question_answer": row.transfer_question_answer,
                     "transfer_completed": row.transfer_completed,
                     "app_version": row.app_version,
                 }
@@ -1334,6 +1446,9 @@ class TrainingDatabase:
                 "revised_logic_chain": row.revised_logic_chain,
                 "initial_question": row.initial_question,
                 "revised_question": row.revised_question,
+                "transfer_concept_answer": row.transfer_concept_answer,
+                "transfer_logic_answer": row.transfer_logic_answer,
+                "transfer_question_answer": row.transfer_question_answer,
                 "transfer_completed": row.transfer_completed,
                 "app_version": row.app_version,
             }

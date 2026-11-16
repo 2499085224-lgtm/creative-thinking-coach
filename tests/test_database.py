@@ -1409,5 +1409,200 @@ class EventExportTest(unittest.TestCase):
         self.assertEqual(payload[0]["difficulty_type"], "testability")
 
 
+class TransferDataTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._db, self._path = _make_test_db()
+        sid, _ = self._db.get_or_create_student("S001")
+        self._session_id = self._db.create_training_session(
+            sid, "apple_browning"
+        )
+
+    def tearDown(self) -> None:
+        os.unlink(self._path)
+
+    def test_transfer_responses_restore_progress(self) -> None:
+        self._db.save_response(
+            self._session_id, "transfer", "concept", "空气和水分"
+        )
+        self._db.save_response(
+            self._session_id,
+            "transfer",
+            "logic",
+            "铁钉接触水 → 发生反应 → 表面变色",
+        )
+        self._db.save_response(
+            self._session_id,
+            "transfer",
+            "question",
+            "在不同湿度下，铁钉生锈速度是否不同？",
+        )
+
+        progress = self._db.load_session_progress(self._session_id)
+        self.assertEqual(progress.transfer_concept, "空气和水分")
+        self.assertEqual(
+            progress.transfer_logic,
+            "铁钉接触水 → 发生反应 → 表面变色",
+        )
+        self.assertEqual(
+            progress.transfer_question,
+            "在不同湿度下，铁钉生锈速度是否不同？",
+        )
+        self.assertEqual(progress.current_step, "transfer_question")
+
+    def test_three_transfer_instances_and_events_are_distinct(self) -> None:
+        start = datetime(
+            2026, 4, 1, 9, 0, 0, tzinfo=timezone.utc
+        )
+        for index, stage in enumerate(("concept", "logic", "question")):
+            instance = self._db.start_stage_instance(
+                self._session_id,
+                "transfer",
+                occurred_at=start.replace(minute=index),
+            )
+            self.assertEqual(instance.instance_number, index + 1)
+            self._db.save_response(
+                self._session_id,
+                "transfer",
+                stage,
+                f"{stage}回答",
+            )
+            self._db.log_event(
+                self._session_id,
+                "transfer",
+                stage,
+                "stage_enter",
+                occurred_at=start.replace(minute=index),
+            )
+            self._db.log_event(
+                self._session_id,
+                "transfer",
+                stage,
+                "first_submission",
+                occurred_at=start.replace(minute=index, second=5),
+            )
+            self._db.complete_stage_instance(
+                self._session_id,
+                "transfer",
+                occurred_at=start.replace(minute=index, second=10),
+            )
+            self._db.log_event(
+                self._session_id,
+                "transfer",
+                stage,
+                "stage_complete",
+                occurred_at=start.replace(minute=index, second=10),
+            )
+
+        with self._db._connect() as conn:
+            instances = conn.execute(
+                "SELECT instance_number, status FROM stage_instances "
+                "WHERE session_id = ? AND module = 'transfer' "
+                "ORDER BY instance_number",
+                (self._session_id,),
+            ).fetchall()
+        self.assertEqual(
+            [(row["instance_number"], row["status"]) for row in instances],
+            [(1, "completed"), (2, "completed"), (3, "completed")],
+        )
+        events = self._db.export_event_data(
+            session_id=self._session_id,
+            module="transfer",
+        )
+        self.assertEqual(
+            [event.stage_instance_number for event in events],
+            [1, 1, 1, 2, 2, 2, 3, 3, 3],
+        )
+        by_stage = {}
+        for event in events:
+            by_stage.setdefault(event.stage, []).append(
+                event.event_type
+            )
+        for stage in ("concept", "logic", "question"):
+            self.assertEqual(
+                by_stage[stage],
+                [
+                    "stage_enter",
+                    "first_submission",
+                    "stage_complete",
+                ],
+            )
+
+    def test_transfer_result_and_export_fields(self) -> None:
+        self._db.save_response(
+            self._session_id, "transfer", "concept", "空气和水分"
+        )
+        self._db.save_response(
+            self._session_id,
+            "transfer",
+            "logic",
+            "接触水 → 反应 → 变色",
+        )
+        self._db.save_response(
+            self._session_id,
+            "transfer",
+            "question",
+            "湿度会影响生锈速度吗？",
+        )
+        self._db.save_transfer_result(
+            self._session_id,
+            "空气和水分",
+            "接触水 → 反应 → 变色",
+            "湿度会影响生锈速度吗？",
+            {"status": "completed"},
+        )
+        self._db.update_session_status(self._session_id, "completed")
+
+        progress = self._db.load_session_progress(self._session_id)
+        self.assertTrue(progress.transfer_completed)
+        self.assertEqual(progress.status, "completed")
+
+        rows = self._db.export_session_data()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row.transfer_concept_answer, "空气和水分")
+        self.assertEqual(
+            row.transfer_logic_answer, "接触水 → 反应 → 变色"
+        )
+        self.assertEqual(
+            row.transfer_question_answer,
+            "湿度会影响生锈速度吗？",
+        )
+        csv_content = TrainingDatabase.rows_to_csv(rows)
+        self.assertIn("transfer_concept_answer", csv_content)
+        self.assertIn("空气和水分", csv_content)
+        json_content = TrainingDatabase.rows_to_json(rows)
+        payload = json.loads(json_content)
+        self.assertEqual(
+            payload[0]["transfer_question_answer"],
+            "湿度会影响生锈速度吗？",
+        )
+
+    def test_determine_current_step_supports_transfer(self) -> None:
+        self.assertEqual(
+            TrainingDatabase._determine_current_step(
+                initial_answer="",
+                revised_answer="",
+                logic_initial_chain="",
+                logic_revised_chain="",
+                question_initial="",
+                question_revised="",
+                transfer_concept="概念",
+            ),
+            "transfer_logic",
+        )
+        self.assertEqual(
+            TrainingDatabase._determine_current_step(
+                initial_answer="",
+                revised_answer="",
+                logic_initial_chain="",
+                logic_revised_chain="",
+                question_initial="",
+                question_revised="",
+                transfer_stage="logic",
+            ),
+            "transfer_logic",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

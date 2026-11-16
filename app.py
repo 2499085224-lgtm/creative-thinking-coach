@@ -77,6 +77,14 @@ from src.research_log import (
     difficulty_type_for_analysis,
     hint_type_for_module,
 )
+from src.transfer_training import (
+    TransferScenario,
+    TransferScenarioLoadError,
+    load_transfer_scenario,
+    validate_transfer_concept,
+    validate_transfer_logic,
+    validate_transfer_question,
+)
 from src.version import APP_VERSION
 
 
@@ -163,6 +171,19 @@ _QUESTION_TRAINING_DEFAULTS: dict[str, Any] = {
     "question_stage_instance_id": "",
     "question_stage_instance_number": 0,
 }
+_TRANSFER_DEFAULTS: dict[str, Any] = {
+    "transfer_step": "intro",
+    "transfer_scenario": None,
+    "transfer_concept": "",
+    "transfer_logic": "",
+    "transfer_question": "",
+    "transfer_concept_draft": "",
+    "transfer_logic_draft": "",
+    "transfer_question_draft": "",
+    "transfer_error": "",
+    "transfer_stage_instance_id": "",
+    "transfer_stage_instance_number": 0,
+}
 _STUDENT_DEFAULTS: dict[str, Any] = {
     "student_code": "",
     "session_id": "",
@@ -181,6 +202,7 @@ def _initialize_session_state() -> None:
         **_CONNECTION_DEFAULTS,
         **_LOGIC_TRAINING_DEFAULTS,
         **_QUESTION_TRAINING_DEFAULTS,
+        **_TRANSFER_DEFAULTS,
         **_STUDENT_DEFAULTS,
     }.items():
         if key not in st.session_state:
@@ -226,6 +248,20 @@ def _reset_question_training_state(
     st.session_state.current_page = page
     if scenario is not None:
         st.session_state.current_scenario = scenario
+
+
+def _reset_transfer_state(
+    *,
+    page: str = "transfer",
+    scenario: TransferScenario | None = None,
+) -> None:
+    """清空迁移任务状态，保留三关训练记录。"""
+
+    for key, default_value in _TRANSFER_DEFAULTS.items():
+        st.session_state[key] = default_value
+    st.session_state.current_page = page
+    if scenario is not None:
+        st.session_state.transfer_scenario = scenario
 
 
 def _request_fingerprint(*values: str) -> str:
@@ -956,6 +992,7 @@ def _reset_all_training_state() -> None:
         **_TRAINING_DEFAULTS,
         **_LOGIC_TRAINING_DEFAULTS,
         **_QUESTION_TRAINING_DEFAULTS,
+        **_TRANSFER_DEFAULTS,
         **_STUDENT_DEFAULTS,
     }.items():
         st.session_state[key] = default_value
@@ -1175,6 +1212,39 @@ def _restore_session(progress: SessionProgress) -> None:
         st.session_state.question_initial = progress.question_initial
     if progress.question_revised:
         st.session_state.question_revised = progress.question_revised
+
+    if progress.transfer_concept:
+        st.session_state.transfer_concept = progress.transfer_concept
+    if progress.transfer_logic:
+        st.session_state.transfer_logic = progress.transfer_logic
+    if progress.transfer_question:
+        st.session_state.transfer_question = progress.transfer_question
+
+    if (
+        progress.transfer_completed
+        or progress.transfer_question
+        or progress.transfer_concept
+        or progress.transfer_logic
+        or progress.transfer_stage
+    ):
+        st.session_state.current_page = "transfer"
+        if progress.transfer_completed:
+            st.session_state.transfer_step = "complete"
+        elif progress.transfer_question:
+            st.session_state.transfer_step = "question"
+            st.session_state.transfer_question_draft = (
+                progress.transfer_question
+            )
+        elif progress.transfer_logic:
+            st.session_state.transfer_step = "question_intro"
+        elif progress.transfer_concept:
+            st.session_state.transfer_step = "logic_intro"
+        elif progress.transfer_stage in {"concept", "logic", "question"}:
+            st.session_state.transfer_step = progress.transfer_stage
+        else:
+            st.session_state.transfer_step = "intro"
+        st.rerun()
+        return
 
     step_map = {
         "intro": "observe",
@@ -2508,7 +2578,6 @@ def _handle_question_revision_submission(
         )
         _complete_stage_instance_safe("question")
         _log_event_safe("question", "revision", "stage_complete")
-        _mark_session_completed()
     finally:
         st.session_state.question_revision_in_flight = False
 
@@ -2717,12 +2786,322 @@ def _render_question_revision_feedback(
             st.rerun()
 
 
+def _get_transfer_scenario() -> TransferScenario | None:
+    scenario = st.session_state.transfer_scenario
+    if isinstance(scenario, TransferScenario):
+        return scenario
+    try:
+        scenario = load_transfer_scenario()
+    except TransferScenarioLoadError as error:
+        st.error(str(error))
+        return None
+    st.session_state.transfer_scenario = scenario
+    return scenario
+
+
+def _start_transfer_stage(stage: str) -> None:
+    _start_stage_instance_safe(
+        "transfer",
+        restart=stage != "concept",
+        stage=stage,
+    )
+
+
+def _save_transfer_result_safe(scenario: TransferScenario) -> bool:
+    if not _persist_enabled():
+        return True
+    session_id = st.session_state.session_id
+    if not session_id:
+        return True
+    try:
+        db = _get_db()
+        if db is None:
+            return False
+        db.save_transfer_result(
+            session_id,
+            st.session_state.transfer_concept,
+            st.session_state.transfer_logic,
+            st.session_state.transfer_question,
+            {
+                "status": "completed",
+                "scenario_id": scenario.id,
+                "scenario_status": scenario.status,
+            },
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _handle_transfer_concept_submission(
+    scenario: TransferScenario,
+    answer: str,
+) -> None:
+    try:
+        validated = validate_transfer_concept(answer)
+    except TrainingInputError as error:
+        st.session_state.transfer_error = str(error)
+        return
+    st.session_state.transfer_concept = validated
+    st.session_state.transfer_error = ""
+    _save_response_safe("transfer", "concept", validated)
+    _log_event_safe("transfer", "concept", "first_submission")
+    _complete_stage_instance_safe("transfer")
+    _log_event_safe("transfer", "concept", "stage_complete")
+    st.session_state.transfer_step = "logic_intro"
+    st.rerun()
+
+
+def _handle_transfer_logic_submission(
+    scenario: TransferScenario,
+    chain: str,
+) -> None:
+    try:
+        validated = validate_transfer_logic(chain)
+    except ConvergentInputError as error:
+        st.session_state.transfer_error = str(error)
+        return
+    validated_text = validated.raw_text
+    st.session_state.transfer_logic = validated_text
+    st.session_state.transfer_error = ""
+    _save_response_safe("transfer", "logic", validated_text)
+    _log_event_safe("transfer", "logic", "first_submission")
+    _complete_stage_instance_safe("transfer")
+    _log_event_safe("transfer", "logic", "stage_complete")
+    st.session_state.transfer_step = "question_intro"
+    st.rerun()
+
+
+def _handle_transfer_question_submission(
+    scenario: TransferScenario,
+    question: str,
+) -> None:
+    try:
+        validated = validate_transfer_question(question)
+    except (QuestionParseError, QuestionInputError) as error:
+        st.session_state.transfer_error = str(error)
+        return
+    validated_text = validated.normalized_text
+    st.session_state.transfer_question = validated_text
+    st.session_state.transfer_error = ""
+    _save_response_safe("transfer", "question", validated_text)
+    _log_event_safe("transfer", "question", "first_submission")
+    _complete_stage_instance_safe("transfer")
+    _log_event_safe("transfer", "question", "stage_complete")
+    if not _save_transfer_result_safe(scenario):
+        st.session_state.transfer_error = (
+            "迁移结果保存未完成，请稍后重试。你的三项回答已经保留。"
+        )
+        return
+    _mark_session_completed()
+    st.session_state.transfer_step = "complete"
+    st.rerun()
+
+
+def _render_transfer_intro(scenario: TransferScenario) -> None:
+    st.caption("新情境挑战 · 无AI迁移任务")
+    st.title(scenario.title)
+    st.warning("本任务不提供AI帮助，请独立完成。")
+    st.caption(scenario.notes)
+    st.subheader("观察到的现象")
+    st.write(scenario.phenomenon)
+    st.subheader("本任务包含三项内容")
+    st.text("1. 概念联想")
+    st.text("2. 逻辑链推演")
+    st.text("3. 科学问题提出")
+    st.info(
+        "本任务用于观察独立迁移过程，不提供提示、答案、评价或自动改写。"
+    )
+    if st.button(
+        "开始迁移任务",
+        key="begin_transfer",
+        type="primary",
+        use_container_width=True,
+    ):
+        _start_transfer_stage("concept")
+        st.session_state.transfer_step = "concept"
+        st.rerun()
+
+
+def _render_transfer_concept(scenario: TransferScenario) -> None:
+    st.caption("迁移任务 · 概念联想")
+    st.title("先独立写下你的联想")
+    st.write(scenario.phenomenon)
+    with st.form("transfer_concept_form", clear_on_submit=False):
+        answer = st.text_area(
+            scenario.concept_task,
+            key="transfer_concept_draft",
+            height=190,
+            max_chars=MAX_ANSWER_LENGTH,
+        )
+        submitted = st.form_submit_button(
+            "提交概念联想",
+            type="primary",
+            use_container_width=True,
+        )
+    if submitted:
+        _handle_transfer_concept_submission(scenario, answer)
+    if st.session_state.transfer_error:
+        st.error(st.session_state.transfer_error)
+
+
+def _render_transfer_logic_intro(scenario: TransferScenario) -> None:
+    st.caption("迁移任务 · 逻辑链推演")
+    st.title("把想法组织成逻辑链")
+    if st.session_state.transfer_concept:
+        st.subheader("你写下的概念联想")
+        st.text(st.session_state.transfer_concept)
+    st.subheader("你的任务")
+    st.write(scenario.logic_chain_task)
+    st.write(scenario.logic_chain_instruction)
+    st.code(scenario.logic_chain_example_format, language=None)
+    st.warning("示例只表示书写格式，不是本题答案。")
+    if st.button(
+        "开始逻辑链推演",
+        key="begin_transfer_logic",
+        type="primary",
+        use_container_width=True,
+    ):
+        _start_transfer_stage("logic")
+        st.session_state.transfer_step = "logic"
+        st.rerun()
+
+
+def _render_transfer_logic(scenario: TransferScenario) -> None:
+    st.caption("迁移任务 · 逻辑链推演")
+    st.title("独立构建你的逻辑链")
+    st.write(scenario.phenomenon)
+    with st.form("transfer_logic_form", clear_on_submit=False):
+        chain = st.text_area(
+            scenario.logic_chain_task,
+            key="transfer_logic_draft",
+            height=210,
+            max_chars=MAX_LOGIC_CHAIN_CHARS,
+        )
+        st.caption(
+            "可以使用“→”或换行；至少写出"
+            f"{scenario.minimum_steps}个步骤。"
+        )
+        submitted = st.form_submit_button(
+            "提交逻辑链",
+            type="primary",
+            use_container_width=True,
+        )
+    if submitted:
+        _handle_transfer_logic_submission(scenario, chain)
+    if st.session_state.transfer_error:
+        st.error(st.session_state.transfer_error)
+
+
+def _render_transfer_question_intro(scenario: TransferScenario) -> None:
+    st.caption("迁移任务 · 科学问题提出")
+    st.title("独立提出你的科学问题")
+    if st.session_state.transfer_concept:
+        st.subheader("你写下的概念联想")
+        st.text(st.session_state.transfer_concept)
+    if st.session_state.transfer_logic:
+        st.subheader("你写下的逻辑链")
+        st.text(st.session_state.transfer_logic)
+    st.subheader("你的任务")
+    st.write(scenario.question_task)
+    st.write(scenario.question_instruction)
+    if scenario.question_requirements:
+        st.subheader("问题基本要求")
+        for requirement in scenario.question_requirements:
+            st.text(f"• {requirement}")
+    if st.button(
+        "开始科学问题提出",
+        key="begin_transfer_question",
+        type="primary",
+        use_container_width=True,
+    ):
+        _start_transfer_stage("question")
+        st.session_state.transfer_step = "question"
+        st.rerun()
+
+
+def _render_transfer_question(scenario: TransferScenario) -> None:
+    st.caption("迁移任务 · 科学问题提出")
+    st.title("独立写下你的科学问题")
+    st.write(scenario.phenomenon)
+    with st.form("transfer_question_form", clear_on_submit=False):
+        question = st.text_area(
+            scenario.question_task,
+            key="transfer_question_draft",
+            height=190,
+            max_chars=MAX_QUESTION_CHARS,
+        )
+        submitted = st.form_submit_button(
+            "提交科学问题",
+            type="primary",
+            use_container_width=True,
+        )
+    if submitted:
+        _handle_transfer_question_submission(scenario, question)
+    if st.session_state.transfer_error:
+        st.error(st.session_state.transfer_error)
+
+
+def _render_transfer_complete(scenario: TransferScenario) -> None:
+    st.caption("新情境挑战 · 完成")
+    st.title("迁移任务完成")
+    st.success("三关训练和新情境挑战已完整完成。")
+    st.info(
+        "本任务不提供AI帮助，也不生成创造力分数或能力鉴定结果。"
+    )
+    st.subheader("你独立完成的三项任务")
+    st.text("1. 概念联想")
+    st.text("2. 逻辑链推演")
+    st.text("3. 科学问题提出")
+    if st.button(
+        "返回首页",
+        key="transfer_return_home",
+        type="primary",
+        use_container_width=True,
+    ):
+        st.session_state.current_page = "home"
+        st.rerun()
+
+
+def _render_transfer(settings: Settings) -> None:
+    del settings
+    scenario = _get_transfer_scenario()
+    if scenario is None:
+        if st.button("返回首页", key="transfer_error_home"):
+            st.session_state.current_page = "home"
+            st.rerun()
+        return
+
+    step = st.session_state.transfer_step
+    if step in {"concept", "logic", "question"}:
+        _resume_stage_instance_safe("transfer")
+    if step == "intro":
+        _render_transfer_intro(scenario)
+    elif step == "concept":
+        _render_transfer_concept(scenario)
+    elif step == "logic_intro":
+        _render_transfer_logic_intro(scenario)
+    elif step == "logic":
+        _render_transfer_logic(scenario)
+    elif step == "question_intro":
+        _render_transfer_question_intro(scenario)
+    elif step == "question":
+        _render_transfer_question(scenario)
+    elif step == "complete":
+        _render_transfer_complete(scenario)
+    else:
+        st.error("迁移任务状态不正确，请返回首页后重新开始。")
+        if st.button("返回首页", key="transfer_invalid_home"):
+            st.session_state.current_page = "home"
+            st.rerun()
+
+
 def _render_training_summary(
     scenario: TrainingScenario,
 ) -> None:
     del scenario
     st.caption("三关训练总结")
-    st.title("你完成了一次完整的科学思考训练")
+    st.title("你完成了三关科学思考训练")
 
     st.subheader("第一关：概念联想")
     initial_analysis = st.session_state.initial_analysis
@@ -2779,10 +3158,20 @@ def _render_training_summary(
         if parts:
             st.write(f"**问题变化**：{'、'.join(parts)}")
 
-    st.success("你完成了一次从概念联想、逻辑组织到科学问题提出的完整训练。")
+    st.success(
+        "你完成了概念联想、逻辑链推演和科学问题提出的三关训练。"
+    )
     st.info(
         "以上结果只代表本轮练习过程，不属于正式能力鉴定或心理测量结果。"
     )
+    if st.button(
+        "进入新情境挑战：独立迁移",
+        key="enter_transfer",
+        type="primary",
+        use_container_width=True,
+    ):
+        _reset_transfer_state(page="transfer")
+        st.rerun()
 
     settings = get_settings()
     if settings.persist_training_data:
@@ -3018,5 +3407,7 @@ elif st.session_state.current_page == "logic_training":
     _render_logic_training(settings)
 elif st.session_state.current_page == "question_training":
     _render_question_training(settings)
+elif st.session_state.current_page == "transfer":
+    _render_transfer(settings)
 else:
     st.error("页面状态不正确，请返回首页后重新开始。")

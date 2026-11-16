@@ -1,0 +1,24 @@
+{
+  "id": "transfer_candidate_001",
+  "title": "铁钉在潮湿空气中生锈",
+  "grade": "初中",
+  "status": "pretest_candidate",
+  "expert_review_status": "pending_expert_review",
+  "phenomenon": "一枚铁钉放在潮湿的空气中，几天后表面出现红褐色物质；放在干燥环境中的铁钉变化较慢。",
+  "concept_task": "请写出你看到这个现象后联想到的科学概念或科学知识。想到多少写多少，也可以从不同角度思考。",
+  "logic_chain_task": "请把你认为与铁钉生锈有关的条件、过程和结果，用箭头连接成一条逻辑链。",
+  "logic_chain_instruction": "每个箭头都应该表示前一步和后一步之间存在一定联系。请尽量说明这个变化是怎样发生的。",
+  "logic_chain_example_format": "条件A → 过程B → 变化C → 结果D",
+  "minimum_steps": 3,
+  "maximum_steps": 10,
+  "question_task": "请根据这个现象，提出一个你真正感兴趣、可以通过观察或实验研究的问题。",
+  "question_requirements": [
+    "与铁钉生锈现象相关",
+    "尽量具体",
+    "可以通过实验、观察或比较获得答案",
+    "具有一定探索空间"
+  ],
+  "question_instruction": "请独立提出一个问题，本任务不提供提示或参考答案。",
+  "estimated_minutes": 12,
+  "notes": "预测试候选情境，需专家审核；不等同于三关训练情境，也不是正式定稿。"
+}
