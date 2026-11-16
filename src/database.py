@@ -1297,7 +1297,7 @@ class TrainingDatabase:
             for s in sessions:
                 responses = conn.execute(
                     "SELECT module, stage, answer_text FROM training_responses "
-                    "WHERE session_id = ?",
+                    "WHERE session_id = ? ORDER BY id",
                     (s["id"],),
                 ).fetchall()
                 initial_answer = ""

@@ -758,6 +758,29 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].status, "in_progress")
 
+    def test_export_uses_latest_attempt_answers(self) -> None:
+        sid, _ = self._db.get_or_create_student("S001")
+        session_id = self._db.create_training_session(
+            sid, "apple_browning"
+        )
+        self._db.save_response(
+            session_id, "divergent", "initial", "第一版联想"
+        )
+        self._db.save_response(
+            session_id, "divergent", "initial", "第二版联想"
+        )
+        self._db.save_response(
+            session_id, "transfer", "concept", "第一版迁移概念"
+        )
+        self._db.save_response(
+            session_id, "transfer", "concept", "第二版迁移概念"
+        )
+        rows = self._db.export_session_data()
+        self.assertEqual(rows[0].initial_answer, "第二版联想")
+        self.assertEqual(
+            rows[0].transfer_concept_answer, "第二版迁移概念"
+        )
+
     def test_export_csv_empty(self) -> None:
         rows = self._db.export_session_data()
         csv_content = TrainingDatabase.rows_to_csv(rows)
