@@ -35,6 +35,16 @@ _STUDENT_CODE_RE = re.compile(r"^[A-Z0-9_-]{3,30}$")
 _MODULES = frozenset({"divergent", "logic", "question", "transfer"})
 _STAGES = frozenset({"initial", "revision", "final"})
 _SESSION_STATUSES = frozenset({"in_progress", "completed", "abandoned"})
+EVENT_TYPES = frozenset(
+    {
+        "stage_enter",
+        "first_submission",
+        "hint_shown",
+        "revision_submission",
+        "stage_complete",
+    }
+)
+SCHEMA_VERSION = 2
 _ANALYSIS_TYPES = frozenset(
     {
         "question_initial",
@@ -108,8 +118,53 @@ class ExportRow:
     app_version: str
 
 
+@dataclass(frozen=True)
+class EventRow:
+    student_code: str
+    session_id: str
+    module: str
+    stage: str
+    event_type: str
+    started_at: str | None
+    ended_at: str | None
+    duration_seconds: float | None
+    attempt_number: int | None
+    response_version: int | None
+    hint_level: int | None
+    hint_type: str | None
+    difficulty_type: str | None
+    created_at: str
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _coerce_utc(value: datetime | str | None) -> datetime:
+    if value is None:
+        return datetime.now(timezone.utc)
+    parsed = _parse_utc(value) if isinstance(value, str) else value
+    if parsed is None:
+        raise ValueError("时间格式不正确。")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _format_utc(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 def _validate_student_code(code: str) -> str:
@@ -169,9 +224,9 @@ class TrainingDatabase:
     # ------------------------------------------------------------------ #
 
     def init_database(self) -> None:
-        """初始化数据库表；多次运行不会破坏已有数据。"""
+        """按版本迁移初始化数据库；多次运行不会破坏已有数据。"""
 
-        ddl = """
+        base_ddl = """
         CREATE TABLE IF NOT EXISTS students (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             student_code TEXT NOT NULL UNIQUE,
@@ -246,8 +301,61 @@ class TrainingDatabase:
         CREATE INDEX IF NOT EXISTS idx_analysis_session_module
             ON analysis_records(session_id, module);
         """
+
+        events_ddl = """
+        CREATE TABLE IF NOT EXISTS training_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            event_key TEXT NOT NULL,
+            module TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            started_at TEXT,
+            ended_at TEXT,
+            duration_seconds REAL,
+            attempt_number INTEGER,
+            response_version INTEGER,
+            hint_level INTEGER,
+            hint_type TEXT,
+            difficulty_type TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES training_sessions(id)
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_training_events_session_key
+            ON training_events(session_id, event_key);
+        CREATE INDEX IF NOT EXISTS idx_training_events_session_module
+            ON training_events(session_id, module, created_at);
+        CREATE INDEX IF NOT EXISTS idx_training_events_started_at
+            ON training_events(started_at);
+        """
+
         with self._connect() as conn:
-            conn.executescript(ddl)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "version INTEGER PRIMARY KEY, "
+                "applied_at TEXT NOT NULL)"
+            )
+            applied_versions = {
+                int(row["version"])
+                for row in conn.execute(
+                    "SELECT version FROM schema_migrations"
+                ).fetchall()
+            }
+            if 1 not in applied_versions:
+                conn.executescript(base_ddl)
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations "
+                    "(version, applied_at) VALUES (1, ?)",
+                    (_utc_now(),),
+                )
+            if 2 not in applied_versions:
+                conn.executescript(events_ddl)
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations "
+                    "(version, applied_at) VALUES (2, ?)",
+                    (_utc_now(),),
+                )
 
     # ------------------------------------------------------------------ #
     # 学生与会话
@@ -524,6 +632,113 @@ class TrainingDatabase:
                     now,
                 ),
             )
+            return int(cursor.lastrowid)
+
+    def log_event(
+        self,
+        session_id: str,
+        module: str,
+        stage: str,
+        event_type: str,
+        *,
+        attempt_number: int | None = None,
+        response_version: int | None = None,
+        hint_level: int | None = None,
+        hint_type: str | None = None,
+        difficulty_type: str | None = None,
+        occurred_at: datetime | str | None = None,
+    ) -> int:
+        """写入一条去重的训练过程事件，返回事件ID。
+
+        时长由后端根据同一会话/模块的 stage_enter 时间和 occurred_at 计算。
+        response_version 与尝试次数一致，表示该阶段回答版本。
+        """
+
+        if module not in _MODULES:
+            raise TrainingSaveError(f"未知模块: {module}")
+        if stage not in _STAGES:
+            raise TrainingSaveError(f"未知阶段: {stage}")
+        if event_type not in EVENT_TYPES:
+            raise TrainingSaveError(f"未知事件类型: {event_type}")
+
+        occurred = _coerce_utc(occurred_at)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if attempt_number is None and event_type in {
+                "first_submission",
+                "hint_shown",
+                "revision_submission",
+                "stage_complete",
+            }:
+                row = conn.execute(
+                    "SELECT MAX(attempt_number) AS max_attempt "
+                    "FROM training_responses "
+                    "WHERE session_id = ? AND module = ? AND stage = ?",
+                    (session_id, module, stage),
+                ).fetchone()
+                if row is not None and row["max_attempt"] is not None:
+                    attempt_number = int(row["max_attempt"])
+            if response_version is None and attempt_number is not None:
+                response_version = attempt_number
+
+            start_row = conn.execute(
+                "SELECT started_at FROM training_events "
+                "WHERE session_id = ? AND module = ? "
+                "AND event_type = 'stage_enter' "
+                "ORDER BY id LIMIT 1",
+                (session_id, module),
+            ).fetchone()
+            stage_start = (
+                _parse_utc(start_row["started_at"])
+                if start_row is not None
+                else None
+            )
+            if event_type == "stage_enter" or stage_start is None:
+                started = occurred
+                duration = 0.0
+            else:
+                started = min(stage_start, occurred)
+                duration = max(
+                    0.0,
+                    (occurred - started).total_seconds(),
+                )
+            ended = occurred
+
+            event_key = f"{module}:{stage}:{event_type}"
+            if attempt_number is not None:
+                event_key += f":{attempt_number}"
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO training_events "
+                "(session_id, event_key, module, stage, event_type, "
+                "started_at, ended_at, duration_seconds, attempt_number, "
+                "response_version, hint_level, hint_type, difficulty_type, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    event_key,
+                    module,
+                    stage,
+                    event_type,
+                    _format_utc(started),
+                    _format_utc(ended),
+                    round(duration, 3),
+                    attempt_number,
+                    response_version,
+                    hint_level,
+                    hint_type,
+                    difficulty_type,
+                    _utc_now(),
+                ),
+            )
+            if cursor.rowcount == 0:
+                existing = conn.execute(
+                    "SELECT id FROM training_events "
+                    "WHERE session_id = ? AND event_key = ?",
+                    (session_id, event_key),
+                ).fetchone()
+                if existing is not None:
+                    return int(existing["id"])
+                raise TrainingSaveError("事件写入失败。")
             return int(cursor.lastrowid)
 
     def save_hint(
@@ -836,6 +1051,157 @@ class TrainingDatabase:
                 "revised_question": row.revised_question,
                 "transfer_completed": row.transfer_completed,
                 "app_version": row.app_version,
+            }
+            for row in rows
+        ]
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+    def export_event_data(
+        self,
+        *,
+        student_code: str | None = None,
+        session_id: str | None = None,
+        module: str | None = None,
+        event_type: str | None = None,
+        status: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ) -> list[EventRow]:
+        """按匿名编号、会话、模块、事件类型和时间导出过程日志。"""
+
+        query = (
+            "SELECT te.*, s.student_code "
+            "FROM training_events te "
+            "JOIN training_sessions ts ON te.session_id = ts.id "
+            "JOIN students s ON ts.student_id = s.id "
+            "WHERE 1=1"
+        )
+        params: list[Any] = []
+        if student_code:
+            query += " AND s.student_code = ?"
+            params.append(student_code.strip().upper())
+        if session_id:
+            query += " AND te.session_id = ?"
+            params.append(session_id)
+        if module:
+            query += " AND te.module = ?"
+            params.append(module)
+        if event_type:
+            query += " AND te.event_type = ?"
+            params.append(event_type)
+        if status:
+            query += " AND ts.status = ?"
+            params.append(status)
+        if date_from:
+            query += " AND COALESCE(te.ended_at, te.created_at) >= ?"
+            params.append(date_from)
+        if date_to:
+            query += " AND COALESCE(te.ended_at, te.created_at) <= ?"
+            params.append(date_to)
+        query += " ORDER BY COALESCE(te.ended_at, te.created_at), te.id"
+
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [
+            EventRow(
+                student_code=row["student_code"],
+                session_id=row["session_id"],
+                module=row["module"],
+                stage=row["stage"],
+                event_type=row["event_type"],
+                started_at=row["started_at"],
+                ended_at=row["ended_at"],
+                duration_seconds=row["duration_seconds"],
+                attempt_number=row["attempt_number"],
+                response_version=row["response_version"],
+                hint_level=row["hint_level"],
+                hint_type=row["hint_type"],
+                difficulty_type=row["difficulty_type"],
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    @staticmethod
+    def rows_to_events_csv(rows: Sequence[EventRow]) -> str:
+        """将过程日志转换为 CSV 字符串。"""
+
+        output = io.StringIO()
+        fieldnames = [
+            "student_code",
+            "session_id",
+            "module",
+            "stage",
+            "event_type",
+            "started_at",
+            "ended_at",
+            "duration_seconds",
+            "attempt_number",
+            "response_version",
+            "hint_level",
+            "hint_type",
+            "difficulty_type",
+            "created_at",
+        ]
+        writer = csv.DictWriter(output, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(
+                {
+                    "student_code": row.student_code,
+                    "session_id": row.session_id,
+                    "module": row.module,
+                    "stage": row.stage,
+                    "event_type": row.event_type,
+                    "started_at": row.started_at or "",
+                    "ended_at": row.ended_at or "",
+                    "duration_seconds": (
+                        row.duration_seconds
+                        if row.duration_seconds is not None
+                        else ""
+                    ),
+                    "attempt_number": (
+                        row.attempt_number
+                        if row.attempt_number is not None
+                        else ""
+                    ),
+                    "response_version": (
+                        row.response_version
+                        if row.response_version is not None
+                        else ""
+                    ),
+                    "hint_level": (
+                        row.hint_level
+                        if row.hint_level is not None
+                        else ""
+                    ),
+                    "hint_type": row.hint_type or "",
+                    "difficulty_type": row.difficulty_type or "",
+                    "created_at": row.created_at,
+                }
+            )
+        return output.getvalue()
+
+    @staticmethod
+    def rows_to_events_json(rows: Sequence[EventRow]) -> str:
+        """将过程日志转换为 JSON 字符串。"""
+
+        data = [
+            {
+                "student_code": row.student_code,
+                "session_id": row.session_id,
+                "module": row.module,
+                "stage": row.stage,
+                "event_type": row.event_type,
+                "started_at": row.started_at,
+                "ended_at": row.ended_at,
+                "duration_seconds": row.duration_seconds,
+                "attempt_number": row.attempt_number,
+                "response_version": row.response_version,
+                "hint_level": row.hint_level,
+                "hint_type": row.hint_type,
+                "difficulty_type": row.difficulty_type,
+                "created_at": row.created_at,
             }
             for row in rows
         ]

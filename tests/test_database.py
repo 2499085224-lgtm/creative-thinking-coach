@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from src.database import (
@@ -839,6 +840,384 @@ class ExitBehaviorTest(unittest.TestCase):
     def test_data_directory_exists(self) -> None:
         db = TrainingDatabase()
         self.assertTrue(Path(db._db_path).parent.exists())
+
+
+class SchemaMigrationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._db, self._path = _make_test_db()
+
+    def tearDown(self) -> None:
+        os.unlink(self._path)
+
+    def _versions(self) -> list[int]:
+        with self._db._connect() as conn:
+            return [
+                int(row["version"])
+                for row in conn.execute(
+                    "SELECT version FROM schema_migrations ORDER BY version"
+                ).fetchall()
+            ]
+
+    def test_initialization_records_versions_and_is_idempotent(self) -> None:
+        self.assertEqual(self._versions(), [1, 2])
+        self._db.init_database()
+        self.assertEqual(self._versions(), [1, 2])
+
+        with self._db._connect() as conn:
+            tables = {
+                row["name"]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+        self.assertIn("schema_migrations", tables)
+        self.assertIn("training_events", tables)
+
+    def test_legacy_database_upgrades_without_losing_data(self) -> None:
+        sid, _ = self._db.get_or_create_student("S001")
+        session_id = self._db.create_training_session(
+            sid, "apple_browning"
+        )
+        self._db.save_response(
+            session_id, "divergent", "initial", "旧版学生回答"
+        )
+
+        with self._db._connect() as conn:
+            conn.executescript(
+                "DROP TABLE training_events; "
+                "DROP TABLE schema_migrations;"
+            )
+
+        self._db.init_database()
+
+        progress = self._db.load_session_progress(session_id)
+        self.assertEqual(progress.initial_answer, "旧版学生回答")
+        self.assertEqual(self._versions(), [1, 2])
+        with self._db._connect() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) AS count FROM training_events"
+            ).fetchone()["count"]
+        self.assertEqual(count, 0)
+
+
+class TrainingEventTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._db, self._path = _make_test_db()
+        sid, _ = self._db.get_or_create_student("S001")
+        self._session_id = self._db.create_training_session(
+            sid, "apple_browning"
+        )
+        self._t0 = datetime(
+            2026, 1, 1, 8, 0, 0, tzinfo=timezone.utc
+        )
+
+    def tearDown(self) -> None:
+        os.unlink(self._path)
+
+    def _events(self, module: str | None = None) -> list[dict]:
+        query = (
+            "SELECT * FROM training_events WHERE session_id = ?"
+        )
+        params: list = [self._session_id]
+        if module is not None:
+            query += " AND module = ?"
+            params.append(module)
+        query += " ORDER BY id"
+        with self._db._connect() as conn:
+            return [
+                dict(row)
+                for row in conn.execute(query, params).fetchall()
+            ]
+
+    def test_event_writes_are_deduplicated(self) -> None:
+        first_id = self._db.log_event(
+            self._session_id,
+            "divergent",
+            "initial",
+            "stage_enter",
+            occurred_at=self._t0,
+        )
+        duplicate_id = self._db.log_event(
+            self._session_id,
+            "divergent",
+            "initial",
+            "stage_enter",
+            occurred_at=self._t0,
+        )
+        self.assertEqual(first_id, duplicate_id)
+        self.assertEqual(len(self._events("divergent")), 1)
+
+        self._db.save_response(
+            self._session_id, "divergent", "initial", "初始回答"
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "initial",
+            "first_submission",
+            occurred_at=self._t0,
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "initial",
+            "first_submission",
+            occurred_at=self._t0,
+        )
+        self.assertEqual(len(self._events("divergent")), 2)
+
+    def test_duration_is_computed_from_stage_enter(self) -> None:
+        self._db.save_response(
+            self._session_id, "divergent", "initial", "初始回答"
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "initial",
+            "stage_enter",
+            occurred_at=self._t0,
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "initial",
+            "first_submission",
+            occurred_at=self._t0.replace(second=5),
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "initial",
+            "hint_shown",
+            hint_level=1,
+            hint_type="concept_expansion",
+            difficulty_type="concept_extension",
+            occurred_at=self._t0.replace(second=12),
+        )
+        self._db.save_response(
+            self._session_id, "divergent", "revision", "修改回答"
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "revision",
+            "revision_submission",
+            occurred_at=self._t0.replace(second=20),
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "revision",
+            "stage_complete",
+            occurred_at=self._t0.replace(second=30),
+        )
+
+        events = {
+            row["event_type"]: row for row in self._events("divergent")
+        }
+        self.assertEqual(
+            events["stage_enter"]["duration_seconds"], 0.0
+        )
+        self.assertEqual(
+            events["first_submission"]["duration_seconds"], 5.0
+        )
+        self.assertEqual(events["hint_shown"]["duration_seconds"], 12.0)
+        self.assertEqual(
+            events["revision_submission"]["duration_seconds"], 20.0
+        )
+        self.assertEqual(
+            events["stage_complete"]["duration_seconds"], 30.0
+        )
+        self.assertEqual(events["hint_shown"]["hint_level"], 1)
+        self.assertEqual(
+            events["hint_shown"]["hint_type"], "concept_expansion"
+        )
+        self.assertEqual(
+            events["hint_shown"]["difficulty_type"],
+            "concept_extension",
+        )
+        self.assertEqual(
+            events["stage_complete"]["attempt_number"], 1
+        )
+        self.assertEqual(
+            events["stage_complete"]["response_version"], 1
+        )
+        self.assertTrue(events["stage_enter"]["created_at"])
+
+    def test_all_three_modules_can_record_complete_stage_events(
+        self,
+    ) -> None:
+        for index, module in enumerate(
+            ("divergent", "logic", "question")
+        ):
+            self._db.save_response(
+                self._session_id, module, "initial", f"{module}初稿"
+            )
+            self._db.save_response(
+                self._session_id, module, "revision", f"{module}修改稿"
+            )
+            start = self._t0.replace(minute=index)
+            for offset, event_type, stage in (
+                (0, "stage_enter", "initial"),
+                (5, "first_submission", "initial"),
+                (10, "hint_shown", "initial"),
+                (20, "revision_submission", "revision"),
+                (30, "stage_complete", "revision"),
+            ):
+                self._db.log_event(
+                    self._session_id,
+                    module,
+                    stage,
+                    event_type,
+                    hint_level=1 if event_type == "hint_shown" else None,
+                    hint_type=(
+                        "unknown"
+                        if event_type == "hint_shown"
+                        else None
+                    ),
+                    difficulty_type=(
+                        "unknown"
+                        if event_type == "hint_shown"
+                        else None
+                    ),
+                    occurred_at=start.replace(second=offset),
+                )
+            events = self._events(module)
+            self.assertEqual(len(events), 5)
+            self.assertEqual(
+                [event["event_type"] for event in events],
+                [
+                    "stage_enter",
+                    "first_submission",
+                    "hint_shown",
+                    "revision_submission",
+                    "stage_complete",
+                ],
+            )
+            self.assertEqual(
+                events[-1]["duration_seconds"], 30.0
+            )
+
+
+class EventExportTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._db, self._path = _make_test_db()
+        self._t0 = datetime(
+            2026, 2, 1, 9, 0, 0, tzinfo=timezone.utc
+        )
+
+    def tearDown(self) -> None:
+        os.unlink(self._path)
+
+    def _create_session(self, student_code: str) -> str:
+        sid, _ = self._db.get_or_create_student(student_code)
+        return self._db.create_training_session(sid, "apple_browning")
+
+    def test_export_events_by_code_session_module_and_time(self) -> None:
+        session_one = self._create_session("S001")
+        session_two = self._create_session("S002")
+        self._db.log_event(
+            session_one,
+            "logic",
+            "initial",
+            "stage_enter",
+            occurred_at=self._t0,
+        )
+        self._db.log_event(
+            session_one,
+            "divergent",
+            "initial",
+            "stage_enter",
+            occurred_at=self._t0.replace(day=2),
+        )
+        self._db.log_event(
+            session_two,
+            "question",
+            "initial",
+            "stage_enter",
+            occurred_at=self._t0.replace(day=3),
+        )
+
+        rows = self._db.export_event_data(student_code="S001")
+        self.assertEqual(len(rows), 2)
+        rows = self._db.export_event_data(session_id=session_one)
+        self.assertEqual(len(rows), 2)
+        rows = self._db.export_event_data(module="logic")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].event_type, "stage_enter")
+        rows = self._db.export_event_data(
+            date_from="2026-02-02T00:00:00+00:00",
+            date_to="2026-02-02T23:59:59+00:00",
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].module, "divergent")
+
+    def test_events_are_exported_in_event_time_order(self) -> None:
+        session_id = self._create_session("S001")
+        self._db.log_event(
+            session_id,
+            "logic",
+            "initial",
+            "stage_enter",
+            occurred_at=self._t0.replace(hour=10),
+        )
+        self._db.log_event(
+            session_id,
+            "divergent",
+            "initial",
+            "stage_enter",
+            occurred_at=self._t0.replace(hour=9),
+        )
+
+        rows = self._db.export_event_data(session_id=session_id)
+        self.assertEqual(
+            [row.module for row in rows],
+            ["divergent", "logic"],
+        )
+
+    def test_event_csv_and_json_include_research_fields(self) -> None:
+        session_id = self._create_session("S001")
+        self._db.log_event(
+            session_id,
+            "question",
+            "initial",
+            "hint_shown",
+            hint_level=1,
+            hint_type="question_refinement",
+            difficulty_type="testability",
+            occurred_at=self._t0,
+        )
+        rows = self._db.export_event_data(student_code="S001")
+        self.assertEqual(len(rows), 1)
+
+        csv_content = TrainingDatabase.rows_to_events_csv(rows)
+        for field in (
+            "student_code",
+            "session_id",
+            "module",
+            "stage",
+            "event_type",
+            "started_at",
+            "ended_at",
+            "duration_seconds",
+            "attempt_number",
+            "response_version",
+            "hint_level",
+            "hint_type",
+            "difficulty_type",
+            "created_at",
+        ):
+            self.assertIn(field, csv_content)
+        self.assertIn("S001", csv_content)
+
+        json_content = TrainingDatabase.rows_to_events_json(rows)
+        payload = json.loads(json_content)
+        self.assertEqual(len(payload), 1)
+        self.assertEqual(payload[0]["event_type"], "hint_shown")
+        self.assertEqual(
+            payload[0]["hint_type"], "question_refinement"
+        )
+        self.assertEqual(payload[0]["difficulty_type"], "testability")
 
 
 if __name__ == "__main__":

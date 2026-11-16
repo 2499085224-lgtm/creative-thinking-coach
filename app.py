@@ -72,6 +72,10 @@ from src.question_training import (
     compare_questions,
     validate_question_input,
 )
+from src.research_log import (
+    difficulty_type_for_analysis,
+    hint_type_for_module,
+)
 from src.version import APP_VERSION
 
 
@@ -272,6 +276,39 @@ def _save_response_safe(
         if db is None:
             return
         db.save_response(session_id, module, stage, answer_text)
+    except Exception:
+        pass
+
+
+def _log_event_safe(
+    module: str,
+    stage: str,
+    event_type: str,
+    *,
+    hint_level: int | None = None,
+    hint_type: str | None = None,
+    difficulty_type: str | None = None,
+) -> None:
+    """安全写入去重的过程事件，不阻塞学生页面。"""
+
+    if not _persist_enabled():
+        return
+    session_id = st.session_state.session_id
+    if not session_id:
+        return
+    try:
+        db = _get_db()
+        if db is None:
+            return
+        db.log_event(
+            session_id,
+            module,
+            stage,
+            event_type,
+            hint_level=hint_level,
+            hint_type=hint_type,
+            difficulty_type=difficulty_type,
+        )
     except Exception:
         pass
 
@@ -565,7 +602,7 @@ def _render_researcher_export() -> None:
         "请在导出后妥善保管，不要用于正式身份识别。"
     )
 
-    col1, col2 = st.columns(2)
+    col1, col2, col3 = st.columns(3)
     with col1:
         filter_code = st.text_input(
             "按匿名编号筛选（留空=全部）",
@@ -579,10 +616,20 @@ def _render_researcher_export() -> None:
             options=["全部", "completed", "in_progress", "abandoned"],
             index=0,
         )
+    with col3:
+        filter_module = st.selectbox(
+            "事件日志按模块筛选",
+            key="export_filter_module",
+            options=["全部", "divergent", "logic", "question"],
+            index=0,
+        )
 
     status_param = None
     if filter_status != "全部":
         status_param = filter_status
+    module_param = None
+    if filter_module != "全部":
+        module_param = filter_module
 
     try:
         db = _get_db()
@@ -618,6 +665,40 @@ def _render_researcher_export() -> None:
         file_name=f"creative_training_export_{date_str}.json",
         mime="application/json",
         key="download_json",
+        use_container_width=True,
+    )
+
+    st.divider()
+    st.caption("训练过程事件日志")
+    try:
+        event_rows = db.export_event_data(
+            student_code=filter_code or None,
+            status=status_param,
+            module=module_param,
+        )
+    except Exception:
+        st.caption("事件日志暂时不可用。")
+        return
+    st.caption(f"共 {len(event_rows)} 条事件")
+    if not event_rows:
+        st.info("暂无可导出的事件日志。")
+        return
+    event_csv = TrainingDatabase.rows_to_events_csv(event_rows)
+    event_json = TrainingDatabase.rows_to_events_json(event_rows)
+    st.download_button(
+        f"下载事件日志 CSV（{len(event_rows)} 条）",
+        data=event_csv.encode("utf-8-sig"),
+        file_name=f"creative_training_events_{date_str}.csv",
+        mime="text/csv",
+        key="download_events_csv",
+        use_container_width=True,
+    )
+    st.download_button(
+        f"下载事件日志 JSON（{len(event_rows)} 条）",
+        data=event_json.encode("utf-8"),
+        file_name=f"creative_training_events_{date_str}.json",
+        mime="application/json",
+        key="download_events_json",
         use_container_width=True,
     )
 
@@ -1098,6 +1179,7 @@ def _handle_initial_submission(
     fingerprint = _request_fingerprint(scenario.id, answer.strip())
 
     _save_response_safe("divergent", "initial", validated_answer)
+    _log_event_safe("divergent", "initial", "first_submission")
 
     if not settings.api_configured:
         st.session_state.initial_error = (
@@ -1153,6 +1235,16 @@ def _handle_initial_submission(
             "divergent", "divergent_initial", analysis
         )
         _save_hint_safe("divergent", 1, analysis.hint, analysis.growth_point)
+        _log_event_safe(
+            "divergent",
+            "initial",
+            "hint_shown",
+            hint_level=analysis.hint_level,
+            hint_type=hint_type_for_module("divergent"),
+            difficulty_type=difficulty_type_for_analysis(
+                "divergent", analysis
+            ),
+        )
     finally:
         st.session_state.initial_in_flight = False
 
@@ -1228,6 +1320,7 @@ def _handle_revision_submission(
     )
 
     _save_response_safe("divergent", "revision", validated_revision)
+    _log_event_safe("divergent", "revision", "revision_submission")
 
     if not settings.api_configured:
         st.session_state.revision_error = (
@@ -1281,6 +1374,7 @@ def _handle_revision_submission(
         _save_analysis_safe(
             "divergent", "divergent_revision", analysis
         )
+        _log_event_safe("divergent", "revision", "stage_complete")
     finally:
         st.session_state.revision_in_flight = False
 
@@ -1520,6 +1614,7 @@ def _handle_logic_initial_submission(
     st.session_state.logic_initial_parsed = parsed
 
     _save_response_safe("logic", "initial", student_chain)
+    _log_event_safe("logic", "initial", "first_submission")
 
     fingerprint = _request_fingerprint(scenario.id, student_chain.strip())
     if st.session_state.logic_initial_in_flight:
@@ -1572,6 +1667,14 @@ def _handle_logic_initial_submission(
             "logic", "logic_chain_initial", analysis
         )
         _save_hint_safe("logic", 1, analysis.hint, analysis.growth_point)
+        _log_event_safe(
+            "logic",
+            "initial",
+            "hint_shown",
+            hint_level=analysis.hint_level,
+            hint_type=hint_type_for_module("logic"),
+            difficulty_type=difficulty_type_for_analysis("logic", analysis),
+        )
     finally:
         st.session_state.logic_initial_in_flight = False
 
@@ -1660,6 +1763,7 @@ def _handle_logic_revision_submission(
     st.session_state.logic_comparison = comparison
 
     _save_response_safe("logic", "revision", revised_chain)
+    _log_event_safe("logic", "revision", "revision_submission")
 
     fingerprint = _request_fingerprint(
         scenario.id,
@@ -1717,6 +1821,7 @@ def _handle_logic_revision_submission(
         _save_analysis_safe(
             "logic", "logic_chain_revision", analysis
         )
+        _log_event_safe("logic", "revision", "stage_complete")
     finally:
         st.session_state.logic_revision_in_flight = False
 
@@ -1992,6 +2097,7 @@ def _render_logic_training(settings: Settings) -> None:
             return
         st.session_state.current_scenario = scenario
 
+    _log_event_safe("logic", "initial", "stage_enter")
     step = st.session_state.logic_training_step
     if step == "intro":
         _render_logic_intro(scenario)
@@ -2062,6 +2168,7 @@ def _handle_question_initial_submission(
     st.session_state.question_initial_parsed = parsed
 
     _save_response_safe("question", "initial", student_question)
+    _log_event_safe("question", "initial", "first_submission")
 
     fingerprint = _request_fingerprint(scenario.id, student_question.strip())
     if st.session_state.question_initial_in_flight:
@@ -2115,6 +2222,16 @@ def _handle_question_initial_submission(
             "question", "question_initial", analysis
         )
         _save_hint_safe("question", 1, analysis.hint, analysis.growth_point)
+        _log_event_safe(
+            "question",
+            "initial",
+            "hint_shown",
+            hint_level=analysis.hint_level,
+            hint_type=hint_type_for_module("question"),
+            difficulty_type=difficulty_type_for_analysis(
+                "question", analysis
+            ),
+        )
     finally:
         st.session_state.question_initial_in_flight = False
 
@@ -2198,6 +2315,7 @@ def _handle_question_revision_submission(
     st.session_state.question_comparison = comparison
 
     _save_response_safe("question", "revision", revised_question)
+    _log_event_safe("question", "revision", "revision_submission")
 
     fingerprint = _request_fingerprint(
         scenario.id,
@@ -2255,6 +2373,7 @@ def _handle_question_revision_submission(
         _save_analysis_safe(
             "question", "question_revision", analysis
         )
+        _log_event_safe("question", "revision", "stage_complete")
         _mark_session_completed()
     finally:
         st.session_state.question_revision_in_flight = False
@@ -2593,6 +2712,7 @@ def _render_question_training(settings: Settings) -> None:
             return
         st.session_state.current_scenario = scenario
 
+    _log_event_safe("question", "initial", "stage_enter")
     step = st.session_state.question_training_step
     if step == "intro":
         _render_question_intro(scenario)
@@ -2624,6 +2744,7 @@ def _render_training(settings: Settings) -> None:
             return
         st.session_state.current_scenario = scenario
 
+    _log_event_safe("divergent", "initial", "stage_enter")
     step = st.session_state.training_step
     if step == "observe":
         _render_scenario_observation(scenario)
