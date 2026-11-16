@@ -141,6 +141,21 @@ def _validate_and_parse_question(
     return parsed
 
 
+def validate_question_input(
+    question: str,
+    *,
+    answer_name: str = "科学问题",
+) -> QuestionParseResult:
+    """供页面在保存前使用的严格校验；过短问题不得入库。"""
+
+    parsed = _validate_and_parse_question(question, answer_name=answer_name)
+    if not parsed.is_valid:
+        raise QuestionInputError(
+            f"{answer_name}过短，请补充更多内容后再提交。"
+        )
+    return parsed
+
+
 def _parse_result_data(parsed: QuestionParseResult) -> dict[str, Any]:
     return {
         "raw_text": parsed.raw_text,

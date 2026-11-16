@@ -209,6 +209,21 @@ def _validate_and_parse_chain(
     return parsed
 
 
+def validate_logic_chain_input(
+    chain: str,
+    *,
+    answer_name: str = "逻辑链",
+) -> LogicChainParseResult:
+    """供页面在保存前使用的严格校验；过短链条不得入库。"""
+
+    parsed = _validate_and_parse_chain(chain, answer_name=answer_name)
+    if parsed.step_count < 2:
+        raise ConvergentInputError(
+            f"{answer_name}至少需要两个非空步骤，请补充后再提交。"
+        )
+    return parsed
+
+
 def _parse_result_data(parsed: LogicChainParseResult) -> dict[str, Any]:
     return {
         "raw_text": parsed.raw_text,

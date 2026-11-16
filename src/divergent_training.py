@@ -187,6 +187,27 @@ def validate_student_answer(
     return cleaned
 
 
+def validate_revision_answers(
+    initial_answer: str,
+    revised_answer: str,
+) -> tuple[str, str]:
+    """校验初始回答和修改稿，并阻止与初稿完全相同的无效修改。"""
+
+    cleaned_initial = validate_student_answer(
+        initial_answer,
+        answer_name="初始回答",
+    )
+    cleaned_revision = validate_student_answer(
+        revised_answer,
+        answer_name="修改后回答",
+    )
+    if _normalized_text(cleaned_initial) == _normalized_text(cleaned_revision):
+        raise TrainingInputError(
+            "修改后回答与初始回答相同。请先补充或调整内容，再完成修改。"
+        )
+    return cleaned_initial, cleaned_revision
+
+
 def _ensure_api_configuration(config: Settings) -> None:
     if not config.api_configured:
         raise DeepSeekConfigError(MISSING_API_KEY_MESSAGE)
@@ -478,18 +499,10 @@ def analyze_revision(
 ) -> RevisionAnalysis:
     """比较修改前后答案；相同答案会在本地拦截，不产生第二次 API 调用。"""
 
-    cleaned_initial = validate_student_answer(
+    cleaned_initial, cleaned_revision = validate_revision_answers(
         initial_answer,
-        answer_name="初始回答",
-    )
-    cleaned_revision = validate_student_answer(
         revised_answer,
-        answer_name="修改后回答",
     )
-    if _normalized_text(cleaned_initial) == _normalized_text(cleaned_revision):
-        raise TrainingInputError(
-            "修改后回答与初始回答相同。请先补充或调整内容，再完成修改。"
-        )
 
     current_config = config or get_settings()
     try:

@@ -479,17 +479,38 @@ class TrainingDatabase:
         module: str,
         stage: str,
         answer_text: str,
-        *,
-        attempt_number: int = 1,
     ) -> int:
-        """保存一条训练回答记录，返回记录ID。"""
+        """保存一条训练回答记录，返回记录ID。
+
+        同一会话、模块和阶段内：
+        - 与最后一条回答完全相同时不重复写入，直接返回已有记录ID；
+        - 否则在事务内计算下一 attempt_number（从1开始递增）。
+        """
 
         if module not in _MODULES:
             raise TrainingSaveError(f"未知模块: {module}")
         if stage not in _STAGES:
             raise TrainingSaveError(f"未知阶段: {stage}")
+        stored_text = answer_text[:50000]
         now = _utc_now()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            latest = conn.execute(
+                "SELECT id, answer_text FROM training_responses "
+                "WHERE session_id = ? AND module = ? AND stage = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (session_id, module, stage),
+            ).fetchone()
+            if latest is not None and latest["answer_text"] == stored_text:
+                return int(latest["id"])
+
+            row = conn.execute(
+                "SELECT COALESCE(MAX(attempt_number), 0) AS max_attempt "
+                "FROM training_responses "
+                "WHERE session_id = ? AND module = ? AND stage = ?",
+                (session_id, module, stage),
+            ).fetchone()
+            next_attempt = int(row["max_attempt"]) + 1
             cursor = conn.execute(
                 "INSERT INTO training_responses "
                 "(session_id, module, stage, attempt_number, answer_text, created_at) "
@@ -498,8 +519,8 @@ class TrainingDatabase:
                     session_id,
                     module,
                     stage,
-                    attempt_number,
-                    answer_text[:50000],
+                    next_attempt,
+                    stored_text,
                     now,
                 ),
             )

@@ -358,6 +358,102 @@ class TrainingResponseTest(unittest.TestCase):
         self.assertEqual(step, "summary")
 
 
+class ResponseAttemptTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._db, self._path = _make_test_db()
+        sid, _ = self._db.get_or_create_student("S001")
+        self._session_id = self._db.create_training_session(
+            sid, "apple_browning"
+        )
+
+    def tearDown(self) -> None:
+        os.unlink(self._path)
+
+    def _rows(self, module: str, stage: str) -> list[dict]:
+        with self._db._connect() as conn:
+            return [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT attempt_number, answer_text "
+                    "FROM training_responses "
+                    "WHERE session_id = ? AND module = ? AND stage = ? "
+                    "ORDER BY id",
+                    (self._session_id, module, stage),
+                ).fetchall()
+            ]
+
+    def test_attempt_number_increments_within_same_stage(self) -> None:
+        first_id = self._db.save_response(
+            self._session_id, "divergent", "initial", "第一次回答"
+        )
+        second_id = self._db.save_response(
+            self._session_id, "divergent", "initial", "第二次回答"
+        )
+        self.assertNotEqual(first_id, second_id)
+        rows = self._rows("divergent", "initial")
+        self.assertEqual(
+            [row["attempt_number"] for row in rows],
+            [1, 2],
+        )
+        self.assertEqual(
+            [row["answer_text"] for row in rows],
+            ["第一次回答", "第二次回答"],
+        )
+
+    def test_different_stage_and_module_start_from_one(self) -> None:
+        self._db.save_response(
+            self._session_id, "divergent", "initial", "第一阶段初稿"
+        )
+        self._db.save_response(
+            self._session_id, "divergent", "initial", "第一阶段新稿"
+        )
+        self._db.save_response(
+            self._session_id, "divergent", "revision", "修改稿"
+        )
+        self._db.save_response(
+            self._session_id, "logic", "initial", "苹果切开 → 变色"
+        )
+
+        self.assertEqual(
+            [row["attempt_number"] for row in self._rows(
+                "divergent", "revision"
+            )],
+            [1],
+        )
+        self.assertEqual(
+            [row["attempt_number"] for row in self._rows(
+                "logic", "initial"
+            )],
+            [1],
+        )
+
+    def test_identical_latest_answer_is_not_saved_twice(self) -> None:
+        first_id = self._db.save_response(
+            self._session_id, "divergent", "initial", "相同回答"
+        )
+        duplicate_id = self._db.save_response(
+            self._session_id, "divergent", "initial", "相同回答"
+        )
+        self.assertEqual(first_id, duplicate_id)
+        rows = self._rows("divergent", "initial")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["attempt_number"], 1)
+
+        self._db.save_response(
+            self._session_id, "divergent", "initial", "新的回答"
+        )
+        third_id = self._db.save_response(
+            self._session_id, "divergent", "initial", "相同回答"
+        )
+        self.assertNotEqual(third_id, first_id)
+        self.assertEqual(
+            [row["attempt_number"] for row in self._rows(
+                "divergent", "initial"
+            )],
+            [1, 2, 3],
+        )
+
+
 class HintRecordTest(unittest.TestCase):
     def setUp(self) -> None:
         self._db, self._path = _make_test_db()

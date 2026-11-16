@@ -19,6 +19,7 @@ from src.convergent_training import (
     analyze_initial_chain,
     analyze_revised_chain,
     compare_chains,
+    validate_logic_chain_input,
 )
 from src.database import (
     DatabaseError,
@@ -37,12 +38,13 @@ from src.divergent_training import (
     TrainingInputError,
     analyze_initial_answer,
     analyze_revision,
+    validate_revision_answers,
+    validate_student_answer,
 )
 from src.logic_chain_parser import (
     MAX_LOGIC_CHAIN_CHARS,
     LogicChainParseError,
     LogicChainParseResult,
-    parse_logic_chain,
 )
 from src.response_models import (
     InitialAnalysis,
@@ -61,7 +63,6 @@ from src.question_parser import (
     MAX_QUESTION_CHARS,
     QuestionParseError,
     QuestionParseResult,
-    parse_question,
 )
 from src.question_training import (
     QuestionComparison,
@@ -69,6 +70,7 @@ from src.question_training import (
     analyze_initial_question,
     analyze_revised_question,
     compare_questions,
+    validate_question_input,
 )
 from src.version import APP_VERSION
 
@@ -257,10 +259,8 @@ def _save_response_safe(
     module: str,
     stage: str,
     answer_text: str,
-    *,
-    attempt_number: int = 1,
 ) -> None:
-    """安全保存训练回答，不阻塞页面。"""
+    """安全保存已通过本地校验的训练回答，不阻塞页面。"""
 
     if not _persist_enabled():
         return
@@ -271,13 +271,7 @@ def _save_response_safe(
         db = _get_db()
         if db is None:
             return
-        db.save_response(
-            session_id,
-            module,
-            stage,
-            answer_text,
-            attempt_number=attempt_number,
-        )
+        db.save_response(session_id, module, stage, answer_text)
     except Exception:
         pass
 
@@ -1092,9 +1086,18 @@ def _handle_initial_submission(
     """先保存草稿，再进行一次受锁保护的首次分析。"""
 
     st.session_state.initial_answer = answer
+    try:
+        validated_answer = validate_student_answer(
+            answer,
+            answer_name="初始回答",
+        )
+    except TrainingInputError as error:
+        st.session_state.initial_request_status = "idle"
+        st.session_state.initial_error = str(error)
+        return
     fingerprint = _request_fingerprint(scenario.id, answer.strip())
 
-    _save_response_safe("divergent", "initial", answer)
+    _save_response_safe("divergent", "initial", validated_answer)
 
     if not settings.api_configured:
         st.session_state.initial_error = (
@@ -1208,6 +1211,15 @@ def _handle_revision_submission(
     """保存修改稿后再调用比较服务，失败时不丢失任何一版答案。"""
 
     st.session_state.revised_answer = revised_answer
+    try:
+        _, validated_revision = validate_revision_answers(
+            st.session_state.initial_answer,
+            revised_answer,
+        )
+    except TrainingInputError as error:
+        st.session_state.revision_request_status = "idle"
+        st.session_state.revision_error = str(error)
+        return
     fingerprint = _request_fingerprint(
         scenario.id,
         st.session_state.initial_answer.strip(),
@@ -1215,7 +1227,7 @@ def _handle_revision_submission(
         revised_answer.strip(),
     )
 
-    _save_response_safe("divergent", "revision", revised_answer)
+    _save_response_safe("divergent", "revision", validated_revision)
 
     if not settings.api_configured:
         st.session_state.revision_error = (
@@ -1499,8 +1511,8 @@ def _handle_logic_initial_submission(
 
     st.session_state.logic_initial_chain = student_chain
     try:
-        parsed = parse_logic_chain(student_chain)
-    except LogicChainParseError as error:
+        parsed = validate_logic_chain_input(student_chain)
+    except (LogicChainParseError, ConvergentInputError) as error:
         st.session_state.logic_initial_parsed = None
         st.session_state.logic_initial_error = str(error)
         st.session_state.logic_initial_request_status = "idle"
@@ -1625,11 +1637,20 @@ def _handle_logic_revision_submission(
 
     st.session_state.logic_revised_chain = revised_chain
     try:
-        revised_parsed = parse_logic_chain(revised_chain)
-        initial_parsed = parse_logic_chain(
-            st.session_state.logic_initial_chain
+        revised_parsed = validate_logic_chain_input(
+            revised_chain,
+            answer_name="修改后逻辑链",
+        )
+        initial_parsed = validate_logic_chain_input(
+            st.session_state.logic_initial_chain,
+            answer_name="初始逻辑链",
         )
         comparison = compare_chains(initial_parsed, revised_parsed)
+        if comparison.is_identical:
+            raise ConvergentInputError(
+                "修改后的逻辑链与初始逻辑链相同。请先补充、删减或调整一个步骤，"
+                "再提交修改。"
+            )
     except (LogicChainParseError, ConvergentInputError) as error:
         st.session_state.logic_revised_parsed = None
         st.session_state.logic_revision_error = str(error)
@@ -2032,8 +2053,8 @@ def _handle_question_initial_submission(
 ) -> None:
     st.session_state.question_initial = student_question
     try:
-        parsed = parse_question(student_question)
-    except QuestionParseError as error:
+        parsed = validate_question_input(student_question)
+    except (QuestionParseError, QuestionInputError) as error:
         st.session_state.question_initial_parsed = None
         st.session_state.question_initial_error = str(error)
         st.session_state.question_initial_request_status = "idle"
@@ -2151,14 +2172,23 @@ def _handle_question_revision_submission(
 ) -> None:
     st.session_state.question_revised = revised_question
     try:
-        revised_parsed = parse_question(revised_question)
-        initial_parsed = parse_question(
-            st.session_state.question_initial
+        revised_parsed = validate_question_input(
+            revised_question,
+            answer_name="修改后问题",
+        )
+        initial_parsed = validate_question_input(
+            st.session_state.question_initial,
+            answer_name="初始问题",
         )
         comparison = compare_questions(
             st.session_state.question_initial,
             revised_question,
         )
+        if comparison.is_identical:
+            raise QuestionInputError(
+                "修改后的问题与初始问题相同。请先补充、删减或调整内容，"
+                "再提交修改。"
+            )
     except (QuestionParseError, QuestionInputError) as error:
         st.session_state.question_revised_parsed = None
         st.session_state.question_revision_error = str(error)
