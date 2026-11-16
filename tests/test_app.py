@@ -9,6 +9,7 @@ from streamlit.testing.v1 import AppTest
 
 from src.convergent_training import FALLBACK_HINT
 from src.deepseek_client import DeepSeekConnectionError
+from src.question_parser import parse_question
 from src.response_models import (
     InitialAnalysis,
     LogicChainFocusLink,
@@ -16,6 +17,7 @@ from src.response_models import (
     LogicChainInitialAnalysis,
     LogicChainLinkReview,
     LogicChainRevisionAnalysis,
+    QuestionInitialAnalysis,
     RevisionAnalysis,
 )
 
@@ -625,6 +627,92 @@ class HomePageTest(unittest.TestCase):
             self.assertEqual(
                 app.session_state["logic_initial_request_status"],
                 "idle",
+            )
+
+
+class QuestionTrainingPageTest(unittest.TestCase):
+    """第三关页面交互的无网络测试。"""
+
+    def setUp(self) -> None:
+        from src import config as config_module
+        config_module._SECRETS_CACHE = None
+
+    def _create_app(self) -> AppTest:
+        return AppTest.from_file(
+            str(PROJECT_ROOT / "app.py"),
+            default_timeout=15,
+        )
+
+    def test_revision_feedback_uses_local_fallback_without_crashing(
+        self,
+    ) -> None:
+        """修改分析进入本地回退且没有可核实变化时，页面不能崩溃。"""
+
+        initial_question = "苹果切开后为什么会变色？"
+        revised_question = "在不同温度下，苹果切面变色速度是否不同？"
+        environment = {
+            **_safe_environment(configured=False),
+            "PERSIST_TRAINING_DATA": "false",
+        }
+
+        with patch.dict(os.environ, environment, clear=False):
+            app = self._create_app().run()
+            app.session_state["student_code"] = "S001"
+            app.session_state["student_id"] = 1
+            app.session_state["session_id"] = "question-test-session"
+            app.session_state["consent_given"] = True
+            app.session_state["current_page"] = "question_training"
+            app.session_state["question_training_step"] = "initial_feedback"
+            app.session_state["question_initial"] = initial_question
+            app.session_state["question_initial_parsed"] = parse_question(
+                initial_question
+            )
+            app.session_state["question_initial_analysis"] = (
+                QuestionInitialAnalysis(
+                    analysis_type="question_initial",
+                    is_answer_valid=True,
+                    question_summary="学生提出了一个关于苹果变色的问题。",
+                    relevance="clear",
+                    specificity="somewhat_broad",
+                    testability="partly_testable",
+                    variable_clarity="partial",
+                    exploration="exploratory",
+                    novelty_note="insufficient_evidence",
+                    strength="你已经用问句形式表达了问题。",
+                    growth_point="可以尝试加入一个能够改变或比较的条件。",
+                    focus_dimension="testability",
+                    hint_level=1,
+                    hint="请检查你的问题能否通过实验或观察获得答案。",
+                    needs_revision=True,
+                )
+            )
+            app.session_state["question_hint"] = (
+                "请检查你的问题能否通过实验或观察获得答案。"
+            )
+            app.run()
+
+            app.text_area(key="question_revised_draft").input(
+                revised_question
+            ).run()
+            app.button(
+                key="FormSubmitter:question_revision_form-提交修改后的问题"
+            ).click().run()
+
+            self.assertFalse(app.exception)
+            self.assertEqual(
+                app.session_state["question_training_step"],
+                "revision_feedback",
+            )
+            analysis = app.session_state["question_revision_analysis"]
+            self.assertTrue(analysis.used_fallback)
+            self.assertEqual(analysis.detected_changes, ())
+            self.assertIn(
+                analysis.change_summary,
+                "\n".join(item.value for item in app.text),
+            )
+            self.assertIn(
+                analysis.fallback_reason,
+                "\n".join(item.value for item in app.warning),
             )
 
 

@@ -3,7 +3,10 @@
 import hashlib
 import io
 import json
+import logging
 import uuid
+from collections.abc import Mapping
+from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from typing import Any
 
@@ -219,6 +222,8 @@ def _request_fingerprint(*values: str) -> str:
 
 _db_instance: TrainingDatabase | None = None
 _db_init_failed = False
+_ANALYSIS_SAVE_FAILURE_COUNT_KEY = "analysis_save_failure_count"
+_LOGGER = logging.getLogger(__name__)
 
 
 def _get_db() -> TrainingDatabase | None:
@@ -299,6 +304,45 @@ def _save_hint_safe(
         pass
 
 
+def _analysis_data_to_json(analysis_data: Any) -> str:
+    """把分析结果转换为可重新解析的 JSON；不把 dataclass 直接交给 json.dumps。"""
+
+    if isinstance(analysis_data, str):
+        return analysis_data
+    if is_dataclass(analysis_data) and not isinstance(analysis_data, type):
+        payload = asdict(analysis_data)
+    elif isinstance(analysis_data, Mapping):
+        payload = dict(analysis_data)
+    else:
+        raise TypeError("不支持的分析结果类型。")
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _record_analysis_save_failure(
+    module: str,
+    analysis_type: str,
+) -> None:
+    """记录安全的失败状态，不包含路径、密钥、学生回答或异常详情。"""
+
+    try:
+        count = st.session_state.get(
+            _ANALYSIS_SAVE_FAILURE_COUNT_KEY,
+            0,
+        )
+        st.session_state[_ANALYSIS_SAVE_FAILURE_COUNT_KEY] = int(count) + 1
+    except Exception:
+        pass
+    _LOGGER.warning(
+        "训练分析记录保存失败，已跳过持久化：module=%s analysis_type=%s",
+        module,
+        analysis_type,
+    )
+
+
 def _save_analysis_safe(
     module: str,
     analysis_type: str,
@@ -310,22 +354,18 @@ def _save_analysis_safe(
     if not session_id:
         return
     try:
-        if isinstance(analysis_data, str):
-            json_str = analysis_data
-        else:
-            json_str = json.dumps(
-                analysis_data,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
         db = _get_db()
         if db is None:
+            _record_analysis_save_failure(module, analysis_type)
             return
         db.save_analysis(
-            session_id, module, analysis_type, json_str
+            session_id,
+            module,
+            analysis_type,
+            _analysis_data_to_json(analysis_data),
         )
     except Exception:
-        pass
+        _record_analysis_save_failure(module, analysis_type)
 
 
 def _mark_session_completed() -> None:
@@ -2288,7 +2328,6 @@ def _render_question_revision_feedback(
     analysis = st.session_state.question_revision_analysis
     initial_parsed = st.session_state.question_initial_parsed
     revised_parsed = st.session_state.question_revised_parsed
-    comparison = st.session_state.question_comparison
     if (
         not isinstance(analysis, QuestionRevisionAnalysis)
         or not isinstance(initial_parsed, QuestionParseResult)
@@ -2325,10 +2364,12 @@ def _render_question_revision_feedback(
             }
             label = change_labels.get(change.change_type, change.change_type)
             st.text(f"{label}：{change.description}")
-    elif isinstance(comparison, QuestionComparison):
-        st.text(comparison.to_prompt_data()["change_summary"])
     else:
-        st.caption("暂未识别到可从两版原文核实的变化。")
+        st.text(
+            analysis.change_summary
+            or "本次没有从两版问题的原文中确认出可核实的变化；"
+            "你的两版问题都已保留。"
+        )
 
     st.subheader("哪些方面更清楚")
     if analysis.improved_dimensions:
