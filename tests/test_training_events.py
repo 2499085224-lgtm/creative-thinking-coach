@@ -188,6 +188,156 @@ class TrainingEventPageTest(unittest.TestCase):
                 )
                 self.assertEqual(len(rerun_events), 5)
 
+    def test_stage_enter_requires_explicit_start(self) -> None:
+        with _temporary_database() as (path, database):
+            student_id, session_id = self._create_session(database)
+            with patch.dict(os.environ, _environment(path), clear=False):
+                app = self._create_app().run()
+                for key, value in {
+                    "student_code": "S001",
+                    "student_id": student_id,
+                    "session_id": session_id,
+                    "consent_given": True,
+                    "current_page": "training",
+                    "training_step": "observe",
+                }.items():
+                    app.session_state[key] = value
+                app.run()
+                app.run()
+                self.assertEqual(
+                    database.export_event_data(
+                        session_id=session_id,
+                        module="divergent",
+                    ),
+                    [],
+                )
+
+                app.button(key="begin_initial_answer").click().run()
+                first_events = database.export_event_data(
+                    session_id=session_id,
+                    module="divergent",
+                )
+                self.assertEqual(len(first_events), 1)
+                self.assertEqual(
+                    first_events[0].event_type, "stage_enter"
+                )
+                self.assertEqual(
+                    first_events[0].stage_instance_number, 1
+                )
+
+                app.run()
+                self.assertEqual(
+                    len(database.export_event_data(
+                        session_id=session_id,
+                        module="divergent",
+                    )),
+                    1,
+                )
+
+    def test_resume_uses_existing_stage_instance(self) -> None:
+        with _temporary_database() as (path, database):
+            student_id, session_id = self._create_session(database)
+            instance = database.start_stage_instance(
+                session_id, "divergent"
+            )
+            database.log_event(
+                session_id,
+                "divergent",
+                "initial",
+                "stage_enter",
+            )
+
+            with patch.dict(os.environ, _environment(path), clear=False):
+                app = self._create_app().run()
+                for key, value in {
+                    "student_code": "S001",
+                    "student_id": student_id,
+                    "session_id": session_id,
+                    "consent_given": True,
+                    "current_page": "training",
+                    "training_step": "initial_answer",
+                }.items():
+                    app.session_state[key] = value
+                app.run()
+
+                self.assertEqual(
+                    app.session_state["training_stage_instance_id"],
+                    instance.id,
+                )
+                self.assertEqual(
+                    app.session_state["training_stage_instance_number"],
+                    1,
+                )
+                self.assertEqual(
+                    len(database.export_event_data(
+                        session_id=session_id,
+                        module="divergent",
+                    )),
+                    1,
+                )
+
+    def test_restart_creates_new_instance_without_cumulative_timing(
+        self,
+    ) -> None:
+        with _temporary_database() as (path, database):
+            student_id, session_id = self._create_session(database)
+            first_instance = database.start_stage_instance(
+                session_id, "divergent"
+            )
+            with patch.dict(os.environ, _environment(path), clear=False):
+                app = self._create_app().run()
+                for key, value in {
+                    "student_code": "S001",
+                    "student_id": student_id,
+                    "session_id": session_id,
+                    "consent_given": True,
+                    "current_page": "training",
+                    "training_step": "revision_feedback",
+                    "initial_answer": "初始回答",
+                    "revised_answer": "修改回答",
+                    "revision_analysis": _revision_analysis(),
+                }.items():
+                    app.session_state[key] = value
+                app.run()
+                app.button(key="restart_scenario").click().run()
+                app.button(key="begin_initial_answer").click().run()
+
+                with database._connect() as conn:
+                    rows = conn.execute(
+                        "SELECT instance_number, status "
+                        "FROM stage_instances WHERE session_id = ? "
+                        "AND module = 'divergent' "
+                        "ORDER BY instance_number",
+                        (session_id,),
+                    ).fetchall()
+                self.assertEqual(
+                    [
+                        (row["instance_number"], row["status"])
+                        for row in rows
+                    ],
+                    [(1, "abandoned"), (2, "in_progress")],
+                )
+                self.assertNotEqual(
+                    first_instance.id,
+                    database.get_latest_stage_instance(
+                        session_id, "divergent"
+                    ).id,
+                )
+                events = database.export_event_data(
+                    session_id=session_id,
+                    module="divergent",
+                )
+                self.assertEqual(
+                    [
+                        event.stage_instance_number
+                        for event in events
+                    ],
+                    [2],
+                )
+                self.assertEqual(
+                    events[0].event_type, "stage_enter"
+                )
+
     def test_logic_stage_records_all_required_events(self) -> None:
         initial_chain = "苹果切开 → 里面发生变化 → 颜色变深"
         revised_chain = (

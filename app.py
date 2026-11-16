@@ -24,6 +24,7 @@ from src.convergent_training import (
 from src.database import (
     DatabaseError,
     SessionProgress,
+    StageInstance,
     StudentCodeValidationError,
     TrainingDatabase,
     TrainingSaveError,
@@ -107,6 +108,8 @@ _TRAINING_DEFAULTS: dict[str, Any] = {
     "initial_request_status": "idle",
     "revision_request_status": "idle",
     "home_error": "",
+    "training_stage_instance_id": "",
+    "training_stage_instance_number": 0,
 }
 _CONNECTION_DEFAULTS: dict[str, Any] = {
     "connection_test_status": "idle",
@@ -134,6 +137,8 @@ _LOGIC_TRAINING_DEFAULTS: dict[str, Any] = {
     "logic_revision_request_fingerprint": "",
     "logic_initial_request_status": "idle",
     "logic_revision_request_status": "idle",
+    "logic_stage_instance_id": "",
+    "logic_stage_instance_number": 0,
 }
 _QUESTION_TRAINING_DEFAULTS: dict[str, Any] = {
     "question_training_step": "intro",
@@ -155,6 +160,8 @@ _QUESTION_TRAINING_DEFAULTS: dict[str, Any] = {
     "question_revision_request_fingerprint": "",
     "question_initial_request_status": "idle",
     "question_revision_request_status": "idle",
+    "question_stage_instance_id": "",
+    "question_stage_instance_number": 0,
 }
 _STUDENT_DEFAULTS: dict[str, Any] = {
     "student_code": "",
@@ -309,6 +316,123 @@ def _log_event_safe(
             hint_type=hint_type,
             difficulty_type=difficulty_type,
         )
+    except Exception:
+        pass
+
+
+_STAGE_STATE_PREFIX = {
+    "divergent": "training",
+    "logic": "logic",
+    "question": "question",
+    "transfer": "transfer",
+}
+
+
+def _get_stage_instance_state(module: str) -> tuple[str, int]:
+    prefix = _STAGE_STATE_PREFIX.get(module, module)
+    instance_id = st.session_state.get(
+        f"{prefix}_stage_instance_id", ""
+    )
+    instance_number = st.session_state.get(
+        f"{prefix}_stage_instance_number", 0
+    )
+    return str(instance_id or ""), int(instance_number or 0)
+
+
+def _set_stage_instance_state(
+    module: str,
+    instance: StageInstance | None,
+) -> None:
+    prefix = _STAGE_STATE_PREFIX.get(module, module)
+    if instance is None:
+        st.session_state[f"{prefix}_stage_instance_id"] = ""
+        st.session_state[f"{prefix}_stage_instance_number"] = 0
+    else:
+        st.session_state[f"{prefix}_stage_instance_id"] = instance.id
+        st.session_state[f"{prefix}_stage_instance_number"] = (
+            instance.instance_number
+        )
+
+
+def _start_stage_instance_safe(
+    module: str,
+    *,
+    restart: bool = False,
+    stage: str = "initial",
+) -> StageInstance | None:
+    """在明确的开始/重启点击时创建或复用阶段实例。"""
+
+    if not _persist_enabled():
+        return None
+    session_id = st.session_state.session_id
+    if not session_id:
+        return None
+    try:
+        db = _get_db()
+        if db is None:
+            return None
+        instance = db.start_stage_instance(
+            session_id,
+            module,
+            restart=restart,
+        )
+        _set_stage_instance_state(module, instance)
+        _log_event_safe(module, stage, "stage_enter")
+        return instance
+    except Exception:
+        return None
+
+
+def _resume_stage_instance_safe(module: str) -> None:
+    """刷新/恢复时继续已有阶段实例，不创建新实例。"""
+
+    if not _persist_enabled():
+        return
+    if _get_stage_instance_state(module)[0]:
+        return
+    session_id = st.session_state.session_id
+    if not session_id:
+        return
+    try:
+        db = _get_db()
+        if db is None:
+            return
+        instance = db.get_active_stage_instance(
+            session_id, module
+        ) or db.get_latest_stage_instance(session_id, module)
+        if instance is not None:
+            _set_stage_instance_state(module, instance)
+    except Exception:
+        pass
+
+
+def _complete_stage_instance_safe(module: str) -> None:
+    if not _persist_enabled():
+        return
+    session_id = st.session_state.session_id
+    if not session_id:
+        return
+    try:
+        db = _get_db()
+        if db is None:
+            return
+        db.complete_stage_instance(session_id, module)
+    except Exception:
+        pass
+
+
+def _abandon_stage_instance_safe(module: str) -> None:
+    if not _persist_enabled():
+        return
+    session_id = st.session_state.session_id
+    if not session_id:
+        return
+    try:
+        db = _get_db()
+        if db is None:
+            return
+        db.abandon_stage_instance(session_id, module)
+        _set_stage_instance_state(module, None)
     except Exception:
         pass
 
@@ -1155,6 +1279,7 @@ def _render_scenario_observation(scenario: TrainingScenario) -> None:
         type="primary",
         use_container_width=True,
     ):
+        _start_stage_instance_safe("divergent")
         st.session_state.training_step = "initial_answer"
         st.rerun()
 
@@ -1374,6 +1499,7 @@ def _handle_revision_submission(
         _save_analysis_safe(
             "divergent", "divergent_revision", analysis
         )
+        _complete_stage_instance_safe("divergent")
         _log_event_safe("divergent", "revision", "stage_complete")
     finally:
         st.session_state.revision_in_flight = False
@@ -1523,6 +1649,7 @@ def _render_revision_feedback(scenario: TrainingScenario) -> None:
                 page="training",
                 scenario=current_scenario,
             )
+            _abandon_stage_instance_safe("divergent")
             st.rerun()
     if enter_logic:
         _reset_logic_training_state(
@@ -1561,6 +1688,7 @@ def _render_logic_intro(scenario: TrainingScenario) -> None:
         type="primary",
         use_container_width=True,
     ):
+        _start_stage_instance_safe("logic")
         st.session_state.logic_training_step = "initial_answer"
         st.rerun()
 
@@ -1590,6 +1718,7 @@ def _render_logic_recovery_controls(
             page="logic_training",
             scenario=scenario,
         )
+        _abandon_stage_instance_safe("logic")
         st.rerun()
     if return_home:
         st.session_state.current_page = "home"
@@ -1821,6 +1950,7 @@ def _handle_logic_revision_submission(
         _save_analysis_safe(
             "logic", "logic_chain_revision", analysis
         )
+        _complete_stage_instance_safe("logic")
         _log_event_safe("logic", "revision", "stage_complete")
     finally:
         st.session_state.logic_revision_in_flight = False
@@ -2075,6 +2205,7 @@ def _render_logic_revision_feedback(scenario: TrainingScenario) -> None:
             page="logic_training",
             scenario=scenario,
         )
+        _abandon_stage_instance_safe("logic")
         st.rerun()
     if return_first:
         st.session_state.current_page = "training"
@@ -2097,8 +2228,9 @@ def _render_logic_training(settings: Settings) -> None:
             return
         st.session_state.current_scenario = scenario
 
-    _log_event_safe("logic", "initial", "stage_enter")
     step = st.session_state.logic_training_step
+    if step != "intro":
+        _resume_stage_instance_safe("logic")
     if step == "intro":
         _render_logic_intro(scenario)
     elif step == "initial_answer":
@@ -2148,6 +2280,7 @@ def _render_question_intro(scenario: TrainingScenario) -> None:
         type="primary",
         use_container_width=True,
     ):
+        _start_stage_instance_safe("question")
         st.session_state.question_training_step = "initial_answer"
         st.rerun()
 
@@ -2373,6 +2506,7 @@ def _handle_question_revision_submission(
         _save_analysis_safe(
             "question", "question_revision", analysis
         )
+        _complete_stage_instance_safe("question")
         _log_event_safe("question", "revision", "stage_complete")
         _mark_session_completed()
     finally:
@@ -2563,6 +2697,7 @@ def _render_question_revision_feedback(
                 page="question_training",
                 scenario=scenario,
             )
+            _abandon_stage_instance_safe("question")
             st.rerun()
     with col2:
         if st.button(
@@ -2687,6 +2822,7 @@ def _render_training_summary(
                 page="question_training",
                 scenario=st.session_state.current_scenario,
             )
+            _abandon_stage_instance_safe("question")
             st.rerun()
     with col3:
         if st.button(
@@ -2712,8 +2848,9 @@ def _render_question_training(settings: Settings) -> None:
             return
         st.session_state.current_scenario = scenario
 
-    _log_event_safe("question", "initial", "stage_enter")
     step = st.session_state.question_training_step
+    if step != "intro":
+        _resume_stage_instance_safe("question")
     if step == "intro":
         _render_question_intro(scenario)
     elif step == "initial_answer":
@@ -2744,8 +2881,9 @@ def _render_training(settings: Settings) -> None:
             return
         st.session_state.current_scenario = scenario
 
-    _log_event_safe("divergent", "initial", "stage_enter")
     step = st.session_state.training_step
+    if step != "observe":
+        _resume_stage_instance_safe("divergent")
     if step == "observe":
         _render_scenario_observation(scenario)
     elif step == "initial_answer":

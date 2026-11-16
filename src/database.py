@@ -44,7 +44,7 @@ EVENT_TYPES = frozenset(
         "stage_complete",
     }
 )
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _ANALYSIS_TYPES = frozenset(
     {
         "question_initial",
@@ -125,6 +125,8 @@ class EventRow:
     module: str
     stage: str
     event_type: str
+    stage_instance_id: str | None
+    stage_instance_number: int | None
     started_at: str | None
     ended_at: str | None
     duration_seconds: float | None
@@ -134,6 +136,17 @@ class EventRow:
     hint_type: str | None
     difficulty_type: str | None
     created_at: str
+
+
+@dataclass(frozen=True)
+class StageInstance:
+    id: str
+    session_id: str
+    module: str
+    instance_number: int
+    status: str
+    started_at: str
+    ended_at: str | None
 
 
 def _utc_now() -> str:
@@ -330,6 +343,25 @@ class TrainingDatabase:
             ON training_events(started_at);
         """
 
+        stage_instances_ddl = """
+        CREATE TABLE IF NOT EXISTS stage_instances (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            module TEXT NOT NULL,
+            instance_number INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'in_progress',
+            started_at TEXT NOT NULL,
+            ended_at TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES training_sessions(id)
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_stage_instances_session_module_number
+            ON stage_instances(session_id, module, instance_number);
+        CREATE INDEX IF NOT EXISTS idx_stage_instances_status
+            ON stage_instances(session_id, module, status);
+        """
+
         with self._connect() as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS schema_migrations ("
@@ -354,6 +386,33 @@ class TrainingDatabase:
                 conn.execute(
                     "INSERT OR IGNORE INTO schema_migrations "
                     "(version, applied_at) VALUES (2, ?)",
+                    (_utc_now(),),
+                )
+            if 3 not in applied_versions:
+                conn.executescript(stage_instances_ddl)
+                event_columns = {
+                    row["name"]
+                    for row in conn.execute(
+                        "PRAGMA table_info(training_events)"
+                    ).fetchall()
+                }
+                if "stage_instance_id" not in event_columns:
+                    conn.execute(
+                        "ALTER TABLE training_events "
+                        "ADD COLUMN stage_instance_id TEXT"
+                    )
+                if "stage_instance_number" not in event_columns:
+                    conn.execute(
+                        "ALTER TABLE training_events "
+                        "ADD COLUMN stage_instance_number INTEGER"
+                    )
+                conn.executescript(
+                    "CREATE INDEX IF NOT EXISTS idx_training_events_instance "
+                    "ON training_events(session_id, module, stage_instance_number);"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations "
+                    "(version, applied_at) VALUES (3, ?)",
                     (_utc_now(),),
                 )
 
@@ -578,6 +637,189 @@ class TrainingDatabase:
         return "intro"
 
     # ------------------------------------------------------------------ #
+    # 阶段实例
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _stage_instance_from_row(row: sqlite3.Row) -> StageInstance:
+        return StageInstance(
+            id=row["id"],
+            session_id=row["session_id"],
+            module=row["module"],
+            instance_number=int(row["instance_number"]),
+            status=row["status"],
+            started_at=row["started_at"],
+            ended_at=row["ended_at"],
+        )
+
+    def get_latest_stage_instance(
+        self,
+        session_id: str,
+        module: str,
+    ) -> StageInstance | None:
+        """返回该会话/模块最近一次阶段实例。"""
+
+        if module not in _MODULES:
+            raise TrainingSaveError(f"未知模块: {module}")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM stage_instances "
+                "WHERE session_id = ? AND module = ? "
+                "ORDER BY instance_number DESC LIMIT 1",
+                (session_id, module),
+            ).fetchone()
+        return self._stage_instance_from_row(row) if row else None
+
+    def get_active_stage_instance(
+        self,
+        session_id: str,
+        module: str,
+    ) -> StageInstance | None:
+        """返回该会话/模块当前进行中的阶段实例。"""
+
+        if module not in _MODULES:
+            raise TrainingSaveError(f"未知模块: {module}")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM stage_instances "
+                "WHERE session_id = ? AND module = ? "
+                "AND status = 'in_progress' "
+                "ORDER BY instance_number DESC LIMIT 1",
+                (session_id, module),
+            ).fetchone()
+        return self._stage_instance_from_row(row) if row else None
+
+    def start_stage_instance(
+        self,
+        session_id: str,
+        module: str,
+        *,
+        restart: bool = False,
+        occurred_at: datetime | str | None = None,
+    ) -> StageInstance:
+        """开始或重启阶段实例。
+
+        - 非重启：复用该模块当前 in_progress 实例；
+        - 重启：将旧 in_progress 实例标记为 abandoned，创建新实例。
+        阶段开始时间由本次调用时间决定，与页面渲染无关。
+        """
+
+        if module not in _MODULES:
+            raise TrainingSaveError(f"未知模块: {module}")
+        occurred = _coerce_utc(occurred_at)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not restart:
+                row = conn.execute(
+                    "SELECT * FROM stage_instances "
+                    "WHERE session_id = ? AND module = ? "
+                    "AND status = 'in_progress' "
+                    "ORDER BY instance_number DESC LIMIT 1",
+                    (session_id, module),
+                ).fetchone()
+                if row is not None:
+                    return self._stage_instance_from_row(row)
+            else:
+                conn.execute(
+                    "UPDATE stage_instances "
+                    "SET status = 'abandoned', ended_at = ? "
+                    "WHERE session_id = ? AND module = ? "
+                    "AND status = 'in_progress'",
+                    (_format_utc(occurred), session_id, module),
+                )
+
+            row = conn.execute(
+                "SELECT COALESCE(MAX(instance_number), 0) AS max_number "
+                "FROM stage_instances "
+                "WHERE session_id = ? AND module = ?",
+                (session_id, module),
+            ).fetchone()
+            instance_number = int(row["max_number"]) + 1
+            instance_id = uuid.uuid4().hex
+            conn.execute(
+                "INSERT INTO stage_instances "
+                "(id, session_id, module, instance_number, status, "
+                "started_at, created_at) "
+                "VALUES (?, ?, ?, ?, 'in_progress', ?, ?)",
+                (
+                    instance_id,
+                    session_id,
+                    module,
+                    instance_number,
+                    _format_utc(occurred),
+                    _utc_now(),
+                ),
+            )
+            return StageInstance(
+                id=instance_id,
+                session_id=session_id,
+                module=module,
+                instance_number=instance_number,
+                status="in_progress",
+                started_at=_format_utc(occurred),
+                ended_at=None,
+            )
+
+    def complete_stage_instance(
+        self,
+        session_id: str,
+        module: str,
+        *,
+        occurred_at: datetime | str | None = None,
+    ) -> StageInstance | None:
+        """完成该模块当前进行中的阶段实例。"""
+
+        if module not in _MODULES:
+            raise TrainingSaveError(f"未知模块: {module}")
+        occurred = _coerce_utc(occurred_at)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM stage_instances "
+                "WHERE session_id = ? AND module = ? "
+                "AND status = 'in_progress' "
+                "ORDER BY instance_number DESC LIMIT 1",
+                (session_id, module),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE stage_instances SET status = 'completed', ended_at = ? "
+                "WHERE id = ?",
+                (_format_utc(occurred), row["id"]),
+            )
+            return StageInstance(
+                id=row["id"],
+                session_id=row["session_id"],
+                module=row["module"],
+                instance_number=int(row["instance_number"]),
+                status="completed",
+                started_at=row["started_at"],
+                ended_at=_format_utc(occurred),
+            )
+
+    def abandon_stage_instance(
+        self,
+        session_id: str,
+        module: str,
+        *,
+        occurred_at: datetime | str | None = None,
+    ) -> None:
+        """放弃当前进行中的阶段实例；新实例在下次明确开始时创建。"""
+
+        if module not in _MODULES:
+            raise TrainingSaveError(f"未知模块: {module}")
+        occurred = _coerce_utc(occurred_at)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE stage_instances "
+                "SET status = 'abandoned', ended_at = ? "
+                "WHERE session_id = ? AND module = ? "
+                "AND status = 'in_progress'",
+                (_format_utc(occurred), session_id, module),
+            )
+
+    # ------------------------------------------------------------------ #
     # 保存记录
     # ------------------------------------------------------------------ #
 
@@ -641,6 +883,7 @@ class TrainingDatabase:
         stage: str,
         event_type: str,
         *,
+        stage_instance_id: str | None = None,
         attempt_number: int | None = None,
         response_version: int | None = None,
         hint_level: int | None = None,
@@ -650,7 +893,7 @@ class TrainingDatabase:
     ) -> int:
         """写入一条去重的训练过程事件，返回事件ID。
 
-        时长由后端根据同一会话/模块的 stage_enter 时间和 occurred_at 计算。
+        时长由后端根据当前阶段实例的 started_at 和 occurred_at 计算。
         response_version 与尝试次数一致，表示该阶段回答版本。
         """
 
@@ -664,6 +907,25 @@ class TrainingDatabase:
         occurred = _coerce_utc(occurred_at)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if stage_instance_id:
+                instance_row = conn.execute(
+                    "SELECT * FROM stage_instances "
+                    "WHERE id = ? AND session_id = ?",
+                    (stage_instance_id, session_id),
+                ).fetchone()
+            else:
+                instance_row = conn.execute(
+                    "SELECT * FROM stage_instances "
+                    "WHERE session_id = ? AND module = ? "
+                    "ORDER BY instance_number DESC LIMIT 1",
+                    (session_id, module),
+                ).fetchone()
+            instance_number = (
+                int(instance_row["instance_number"])
+                if instance_row is not None
+                else None
+            )
+
             if attempt_number is None and event_type in {
                 "first_submission",
                 "hint_shown",
@@ -681,44 +943,67 @@ class TrainingDatabase:
             if response_version is None and attempt_number is not None:
                 response_version = attempt_number
 
-            start_row = conn.execute(
-                "SELECT started_at FROM training_events "
-                "WHERE session_id = ? AND module = ? "
-                "AND event_type = 'stage_enter' "
-                "ORDER BY id LIMIT 1",
-                (session_id, module),
-            ).fetchone()
-            stage_start = (
-                _parse_utc(start_row["started_at"])
-                if start_row is not None
+            instance_start = (
+                _parse_utc(instance_row["started_at"])
+                if instance_row is not None
                 else None
             )
-            if event_type == "stage_enter" or stage_start is None:
-                started = occurred
-                duration = 0.0
-            else:
-                started = min(stage_start, occurred)
+            if instance_start is not None:
+                started = min(instance_start, occurred)
                 duration = max(
                     0.0,
                     (occurred - started).total_seconds(),
                 )
+            else:
+                start_row = conn.execute(
+                    "SELECT started_at FROM training_events "
+                    "WHERE session_id = ? AND module = ? "
+                    "AND event_type = 'stage_enter' "
+                    "ORDER BY id LIMIT 1",
+                    (session_id, module),
+                ).fetchone()
+                legacy_start = (
+                    _parse_utc(start_row["started_at"])
+                    if start_row is not None
+                    else None
+                )
+                if event_type == "stage_enter" or legacy_start is None:
+                    started = occurred
+                    duration = 0.0
+                else:
+                    started = min(legacy_start, occurred)
+                    duration = max(
+                        0.0,
+                        (occurred - started).total_seconds(),
+                    )
             ended = occurred
 
             event_key = f"{module}:{stage}:{event_type}"
+            if instance_number is not None:
+                event_key = (
+                    f"{module}:{instance_number}:{stage}:{event_type}"
+                )
             if attempt_number is not None:
                 event_key += f":{attempt_number}"
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO training_events "
                 "(session_id, event_key, module, stage, event_type, "
+                "stage_instance_id, stage_instance_number, "
                 "started_at, ended_at, duration_seconds, attempt_number, "
                 "response_version, hint_level, hint_type, difficulty_type, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     event_key,
                     module,
                     stage,
                     event_type,
+                    (
+                        instance_row["id"]
+                        if instance_row is not None
+                        else None
+                    ),
+                    instance_number,
                     _format_utc(started),
                     _format_utc(ended),
                     round(duration, 3),
@@ -1109,6 +1394,8 @@ class TrainingDatabase:
                 module=row["module"],
                 stage=row["stage"],
                 event_type=row["event_type"],
+                stage_instance_id=row["stage_instance_id"],
+                stage_instance_number=row["stage_instance_number"],
                 started_at=row["started_at"],
                 ended_at=row["ended_at"],
                 duration_seconds=row["duration_seconds"],
@@ -1133,6 +1420,8 @@ class TrainingDatabase:
             "module",
             "stage",
             "event_type",
+            "stage_instance_id",
+            "stage_instance_number",
             "started_at",
             "ended_at",
             "duration_seconds",
@@ -1153,6 +1442,12 @@ class TrainingDatabase:
                     "module": row.module,
                     "stage": row.stage,
                     "event_type": row.event_type,
+                    "stage_instance_id": row.stage_instance_id or "",
+                    "stage_instance_number": (
+                        row.stage_instance_number
+                        if row.stage_instance_number is not None
+                        else ""
+                    ),
                     "started_at": row.started_at or "",
                     "ended_at": row.ended_at or "",
                     "duration_seconds": (
@@ -1193,6 +1488,8 @@ class TrainingDatabase:
                 "module": row.module,
                 "stage": row.stage,
                 "event_type": row.event_type,
+                "stage_instance_id": row.stage_instance_id,
+                "stage_instance_number": row.stage_instance_number,
                 "started_at": row.started_at,
                 "ended_at": row.ended_at,
                 "duration_seconds": row.duration_seconds,

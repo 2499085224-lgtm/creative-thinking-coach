@@ -842,6 +842,183 @@ class ExitBehaviorTest(unittest.TestCase):
         self.assertTrue(Path(db._db_path).parent.exists())
 
 
+class StageInstanceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._db, self._path = _make_test_db()
+        sid, _ = self._db.get_or_create_student("S001")
+        self._session_id = self._db.create_training_session(
+            sid, "apple_browning"
+        )
+        self._t0 = datetime(
+            2026, 3, 1, 8, 0, 0, tzinfo=timezone.utc
+        )
+
+    def tearDown(self) -> None:
+        os.unlink(self._path)
+
+    def test_start_reuses_active_instance(self) -> None:
+        first = self._db.start_stage_instance(
+            self._session_id,
+            "divergent",
+            occurred_at=self._t0,
+        )
+        second = self._db.start_stage_instance(
+            self._session_id,
+            "divergent",
+            occurred_at=self._t0.replace(minute=5),
+        )
+        self.assertEqual(first.id, second.id)
+        self.assertEqual(first.instance_number, 1)
+        self.assertEqual(
+            self._db.get_latest_stage_instance(
+                self._session_id, "divergent"
+            ).instance_number,
+            1,
+        )
+
+    def test_restart_creates_new_number_and_abandons_old(self) -> None:
+        first = self._db.start_stage_instance(
+            self._session_id, "divergent", occurred_at=self._t0
+        )
+        second = self._db.start_stage_instance(
+            self._session_id,
+            "divergent",
+            restart=True,
+            occurred_at=self._t0.replace(minute=10),
+        )
+        self.assertNotEqual(first.id, second.id)
+        self.assertEqual(second.instance_number, 2)
+
+        with self._db._connect() as conn:
+            rows = conn.execute(
+                "SELECT instance_number, status FROM stage_instances "
+                "WHERE session_id = ? AND module = ? "
+                "ORDER BY instance_number",
+                (self._session_id, "divergent"),
+            ).fetchall()
+        self.assertEqual(
+            [(row["instance_number"], row["status"]) for row in rows],
+            [(1, "abandoned"), (2, "in_progress")],
+        )
+
+    def test_complete_closes_current_instance(self) -> None:
+        self._db.start_stage_instance(
+            self._session_id, "divergent", occurred_at=self._t0
+        )
+        completed = self._db.complete_stage_instance(
+            self._session_id,
+            "divergent",
+            occurred_at=self._t0.replace(minute=5),
+        )
+        self.assertIsNotNone(completed)
+        self.assertEqual(completed.status, "completed")
+        self.assertIsNotNone(completed.ended_at)
+        self.assertIsNone(
+            self._db.complete_stage_instance(
+                self._session_id, "divergent"
+            )
+        )
+
+    def test_duration_is_isolated_between_instances(self) -> None:
+        self._db.start_stage_instance(
+            self._session_id, "divergent", occurred_at=self._t0
+        )
+        self._db.save_response(
+            self._session_id, "divergent", "initial", "第一次练习"
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "initial",
+            "first_submission",
+            occurred_at=self._t0.replace(second=5),
+        )
+        self._db.complete_stage_instance(
+            self._session_id,
+            "divergent",
+            occurred_at=self._t0.replace(second=10),
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "revision",
+            "stage_complete",
+            occurred_at=self._t0.replace(second=10),
+        )
+
+        self._db.start_stage_instance(
+            self._session_id,
+            "divergent",
+            restart=True,
+            occurred_at=self._t0.replace(minute=1, second=40),
+        )
+        self._db.save_response(
+            self._session_id, "divergent", "initial", "第二次练习"
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "initial",
+            "first_submission",
+            occurred_at=self._t0.replace(minute=1, second=45),
+        )
+
+        with self._db._connect() as conn:
+            rows = conn.execute(
+                "SELECT event_type, duration_seconds, "
+                "stage_instance_number FROM training_events "
+                "WHERE session_id = ? AND module = ? ORDER BY id",
+                (self._session_id, "divergent"),
+            ).fetchall()
+        self.assertEqual(
+            [row["stage_instance_number"] for row in rows],
+            [1, 1, 2],
+        )
+        self.assertEqual(rows[0]["duration_seconds"], 5.0)
+        self.assertEqual(rows[1]["duration_seconds"], 10.0)
+        self.assertEqual(rows[2]["duration_seconds"], 5.0)
+
+    def test_export_distinguishes_multiple_instances(self) -> None:
+        self._db.start_stage_instance(
+            self._session_id, "divergent", occurred_at=self._t0
+        )
+        self._db.complete_stage_instance(
+            self._session_id,
+            "divergent",
+            occurred_at=self._t0.replace(second=5),
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "revision",
+            "stage_complete",
+            occurred_at=self._t0.replace(second=5),
+        )
+        self._db.start_stage_instance(
+            self._session_id,
+            "divergent",
+            restart=True,
+            occurred_at=self._t0.replace(second=10),
+        )
+        self._db.log_event(
+            self._session_id,
+            "divergent",
+            "initial",
+            "stage_enter",
+            occurred_at=self._t0.replace(second=10),
+        )
+
+        rows = self._db.export_event_data(
+            session_id=self._session_id,
+            module="divergent",
+        )
+        self.assertEqual(
+            [row.stage_instance_number for row in rows],
+            [1, 2],
+        )
+        self.assertTrue(all(row.stage_instance_id for row in rows))
+
+
 class SchemaMigrationTest(unittest.TestCase):
     def setUp(self) -> None:
         self._db, self._path = _make_test_db()
@@ -859,9 +1036,9 @@ class SchemaMigrationTest(unittest.TestCase):
             ]
 
     def test_initialization_records_versions_and_is_idempotent(self) -> None:
-        self.assertEqual(self._versions(), [1, 2])
+        self.assertEqual(self._versions(), [1, 2, 3])
         self._db.init_database()
-        self.assertEqual(self._versions(), [1, 2])
+        self.assertEqual(self._versions(), [1, 2, 3])
 
         with self._db._connect() as conn:
             tables = {
@@ -870,8 +1047,17 @@ class SchemaMigrationTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
+            event_columns = {
+                row["name"]
+                for row in conn.execute(
+                    "PRAGMA table_info(training_events)"
+                ).fetchall()
+            }
         self.assertIn("schema_migrations", tables)
         self.assertIn("training_events", tables)
+        self.assertIn("stage_instances", tables)
+        self.assertIn("stage_instance_id", event_columns)
+        self.assertIn("stage_instance_number", event_columns)
 
     def test_legacy_database_upgrades_without_losing_data(self) -> None:
         sid, _ = self._db.get_or_create_student("S001")
@@ -885,6 +1071,7 @@ class SchemaMigrationTest(unittest.TestCase):
         with self._db._connect() as conn:
             conn.executescript(
                 "DROP TABLE training_events; "
+                "DROP TABLE stage_instances; "
                 "DROP TABLE schema_migrations;"
             )
 
@@ -892,7 +1079,7 @@ class SchemaMigrationTest(unittest.TestCase):
 
         progress = self._db.load_session_progress(session_id)
         self.assertEqual(progress.initial_answer, "旧版学生回答")
-        self.assertEqual(self._versions(), [1, 2])
+        self.assertEqual(self._versions(), [1, 2, 3])
         with self._db._connect() as conn:
             count = conn.execute(
                 "SELECT COUNT(*) AS count FROM training_events"
@@ -1197,6 +1384,8 @@ class EventExportTest(unittest.TestCase):
             "module",
             "stage",
             "event_type",
+            "stage_instance_id",
+            "stage_instance_number",
             "started_at",
             "ended_at",
             "duration_seconds",
