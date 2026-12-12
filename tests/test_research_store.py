@@ -166,7 +166,7 @@ class StudyAndParticipantTest(StoreFixture):
 
     def test_participant_code_validation_and_duplicates(self) -> None:
         self.assertEqual(validate_participant_code(" p001 "), "P001")
-        for bad in ("", "ab", "含中文编号", "P 001"):
+        for bad in ("", "含中文编号", "P 001", "P.001"):
             with self.assertRaises(ResearchValidationError):
                 validate_participant_code(bad)
         with self.assertRaises(DuplicateParticipantError):

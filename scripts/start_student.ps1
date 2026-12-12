@@ -3,7 +3,7 @@
 学生端一键启动：只启动学生网页（8501），不启动研究者工作台。
 - 自动寻找可用的 Python（优先项目内 .venv-opencode / .venv）；
 - 默认只允许本机访问；加 -Lan 则允许同一 Wi-Fi 下的手机访问并打印局域网地址；
-- 学生端与研究库共用 data\research.db（编号由研究者在实验前生成）。
+- 学生端与研究库共用 data\research.db（编号可用名单，也可让学生直接输入）。
 停止：双击“停止应用.bat”。
 #>
 param(
@@ -106,7 +106,7 @@ if ($ready) {
         Write-Host "提示：手机与电脑需连同一个 Wi-Fi；防火墙放行 Python 后手机才能打开。" -ForegroundColor DarkGray
     }
     Write-Host "研究库：$DbPath" -ForegroundColor DarkGray
-    Write-Host "编号由研究者在实验前生成并导入；学生只需输入编号。" -ForegroundColor DarkGray
+    Write-Host "学生输入任意编号即可开始（名单内编号优先按名单分组）。" -ForegroundColor DarkGray
     Write-Host "停止：双击“停止应用.bat”。" -ForegroundColor DarkGray
     Start-Process $targetUrl
 } else {

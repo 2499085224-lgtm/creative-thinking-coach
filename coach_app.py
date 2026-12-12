@@ -103,6 +103,30 @@ def _store() -> ResearchStore:
     return ResearchStore(db_path=_research_db_path())
 
 
+def _open_entry_policy(store: ResearchStore) -> access.OpenEntryPolicy | None:
+    """默认放开编号：任何编号都能进入；设 CT_OPEN_ENTRY=0 可恢复名单校验。"""
+
+    if os.getenv("CT_OPEN_ENTRY", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    external = os.getenv("CT_OPEN_STUDY", "").strip()
+    study = store.find_study_by_external_id(external) if external else None
+    if study is None:
+        studies = store.list_studies()
+        study = studies[0] if studies else None
+    if study is None:
+        study = store.create_study(
+            "自由编号研究",
+            description="学生直接输入编号时自动归档的研究，可随时改用预生成名单。",
+            external_id="open-entry",
+            actor="student",
+        )
+    return access.OpenEntryPolicy(
+        study_id=study.id,
+        default_group=os.getenv("CT_OPEN_GROUP", "experiment").strip() or "experiment",
+        control_prefix=os.getenv("CT_CONTROL_PREFIX", "C").strip(),
+    )
+
+
 def _service(source: str) -> ScaffoldService:
     key = f"scaffold_{source}"
     if key not in st.session_state:
@@ -281,9 +305,10 @@ def _goto_stage_start(stage: str) -> None:
 
 def _research_entry() -> None:
     store = _store()
+    open_entry = _open_entry_policy(store)
     st.markdown(
         '<div class="entry-title">参与者入口</div>'
-        '<div class="entry-sub">输入研究者发给你的参与码（形如 K7Q2-M9X4）。'
+        '<div class="entry-sub">输入研究者发给你的编号（字母或数字均可）。'
         "编号只用于匹配前后测，不含姓名。</div>",
         unsafe_allow_html=True,
     )
@@ -316,9 +341,9 @@ def _research_entry() -> None:
         return
 
     code = st.text_input(
-        "参与码",
-        placeholder="例如 K7Q2-M9X4",
-        max_chars=20,
+        "编号",
+        placeholder="例如 K7Q2-M9X4 或 12",
+        max_chars=24,
         key="entry_code_input",
         label_visibility="collapsed",
     )
@@ -329,7 +354,7 @@ def _research_entry() -> None:
         if st.button("在这里继续（结束另一个窗口）", key="entry_force", use_container_width=True):
             raw = (st.session_state.get("last_entry_code") or code or "").strip()
             try:
-                forced = access.login(store, raw, _entry_pepper(), force=True)
+                forced = access.login(store, raw, _entry_pepper(), force=True, open_entry=open_entry)
             except Exception:  # noqa: BLE001
                 forced = None
             if forced is not None and forced.status == access.STATUS_OK and forced.participant is not None:
@@ -341,11 +366,11 @@ def _research_entry() -> None:
     if st.button("进入实验", type="primary", key="entry_go", use_container_width=True):
         raw = (code or "").strip()
         if not raw:
-            st.warning("请先输入参与码。")
+            st.warning("请先输入编号。")
             return
         st.session_state["last_entry_code"] = raw
         try:
-            result = access.login(store, raw, _entry_pepper())
+            result = access.login(store, raw, _entry_pepper(), open_entry=open_entry)
         except Exception:  # noqa: BLE001 - 入口永不把内部异常暴露给学生
             st.error("暂时无法进入，请稍后重试或联系研究者。")
             return
@@ -398,7 +423,7 @@ def render_welcome() -> None:
         )
         st.markdown(
             '<div class="wl-note">大约需要 20–30 分钟，请在安静的环境里一次完成。'
-            "中途关闭页面时，用同一个参与码回来可以接着做。</div>",
+            "中途关闭页面时，用同一个编号回来可以接着做。</div>",
             unsafe_allow_html=True,
         )
         with st.container(border=True):
@@ -406,7 +431,7 @@ def render_welcome() -> None:
     with right:
         st.markdown(f'<div class="wl-scene">{art.welcome_scene()}</div>', unsafe_allow_html=True)
         st.markdown(
-            '<div class="wl-note" style="text-align:center">你的作答只以参与码形式保存，不含姓名。</div>',
+            '<div class="wl-note" style="text-align:center">你的作答只以编号形式保存，不含姓名。</div>',
             unsafe_allow_html=True,
         )
 

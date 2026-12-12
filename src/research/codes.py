@@ -60,6 +60,38 @@ def normalize_entry_code(raw: str) -> str:
     return text
 
 
+OPEN_CODE_MIN_LENGTH = 1
+OPEN_CODE_MAX_LENGTH = 24
+
+
+def normalize_open_code(raw: str) -> str:
+    """宽松编号：字母/数字 1–24 位，允许空格、短横线。
+
+    用于“任何编号都能进”的模式；预先生成的参与码仍走严格格式。
+    """
+
+    text = (raw or "").strip().upper()
+    text = text.replace("－", "-").replace("—", "-")
+    text = _NORMALIZE_RE.sub("", text)
+    if not text:
+        raise EntryCodeError("请输入编号。")
+    if len(text) < OPEN_CODE_MIN_LENGTH or len(text) > OPEN_CODE_MAX_LENGTH:
+        raise EntryCodeError("编号应为 1–24 位字母或数字。")
+    if not _ALLOWED_RE.match(text):
+        raise EntryCodeError("编号只能包含字母和数字。")
+    return text
+
+
+def hash_open_code(raw: str, pepper: str) -> str:
+    """宽松编号的 HMAC 摘要；与严格参与码互不相同的命名空间。"""
+
+    normalized = normalize_open_code(raw)
+    key = (pepper or "").encode("utf-8")
+    if not key:
+        raise EntryCodeError("服务端缺少参与码密钥，无法校验。")
+    return hmac.new(key, f"open:{normalized}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def format_entry_code(normalized: str) -> str:
     text = normalize_entry_code(normalized)
     return f"{text[:_GROUP_SIZE]}-{text[_GROUP_SIZE:]}"

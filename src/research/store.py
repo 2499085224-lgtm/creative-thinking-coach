@@ -44,7 +44,7 @@ from src.research.rubrics import DEFAULT_RUBRICS, Rubric, rubric_from_row
 from src.scaffold.policy import PolicyState, PriorHint, answer_fingerprint
 from src.scaffold.service import ScaffoldResult
 
-_PARTICIPANT_CODE_RE = re.compile(r"^[A-Z0-9_-]{3,30}$")
+_PARTICIPANT_CODE_RE = re.compile(r"^[A-Z0-9_-]{1,30}$")
 _STEP_KEY_RE = re.compile(r"^[a-z0-9_]{1,60}$")
 _HUMAN_RATER_RE = re.compile(r"^[A-Za-z0-9_-]{1,30}$")
 
@@ -106,9 +106,9 @@ def validate_participant_code(raw: str) -> str:
     code = (raw or "").strip().upper()
     if not code:
         raise ResearchValidationError("匿名编号不能为空。")
-    if len(code) < 3 or len(code) > 30 or not _PARTICIPANT_CODE_RE.match(code):
+    if len(code) < 1 or len(code) > 30 or not _PARTICIPANT_CODE_RE.match(code):
         raise ResearchValidationError(
-            "匿名编号需为 3-30 位字母、数字、下划线或短横线，例如 P001。"
+            "匿名编号需为 1-30 位字母、数字、下划线或短横线，例如 P001。"
         )
     return code
 
