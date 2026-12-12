@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
 from src.scaffold.difficulties import MAX_SCAFFOLD_LEVEL
+from src.scaffold.guards import squash
 
 POLICY_VERSION = "v1"
+
+
+def answer_fingerprint(text: str) -> str:
+    """回答指纹：用于判断“同一回答重复求助”，不改变原文。"""
+
+    return hashlib.sha256(squash(text or "").encode("utf-8")).hexdigest()[:24]
 
 REASON_LABELS = {
     "first_difficulty": "首次发现困难",

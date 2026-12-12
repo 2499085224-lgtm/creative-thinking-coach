@@ -18,7 +18,7 @@ from src.scaffold.library import (
     frame_for,
 )
 from src.scaffold.models import DiagnosisParseError, parse_model_diagnosis
-from src.scaffold.policy import PolicyState, ScaffoldPolicy
+from src.scaffold.policy import PolicyState, ScaffoldPolicy, answer_fingerprint
 from src.scaffold.prompt import PROMPT_VERSION, DiagnosisContext, build_diagnosis_messages
 
 SAFE_FALLBACK_NOTICE = (
@@ -139,11 +139,14 @@ class ScaffoldService:
         client: DiagnosisClient | None = None,
         source: str = "template",
         policy: ScaffoldPolicy | None = None,
+        build_error: str = "",
     ) -> None:
         self.client = client
         self.source = source
         self.policy = policy or ScaffoldPolicy()
         self.model_name = str(getattr(client, "model_name", "") or "")
+        # 真实模型配置失败时的原因（只用于研究者界面提示，不展示给学生）。
+        self.build_error = build_error
 
     # -- 对外入口 ---------------------------------------------------------
     def assess(
@@ -157,6 +160,8 @@ class ScaffoldService:
     ) -> ScaffoldResult:
         started = time.perf_counter()
         text = (answer_text or "").strip()
+        if text and not state.current_fingerprint:
+            state = replace(state, current_fingerprint=answer_fingerprint(text))
         local = detect(module, text)
         detector = dict(local.extracted)
         detector["findings"] = [finding.code for finding in local.findings]
@@ -212,6 +217,13 @@ class ScaffoldService:
                 )
                 raw_model = self.client.complete(messages)
                 diagnosis = parse_model_diagnosis(raw_model, module=module, answer_text=text)
+            except ScaffoldClientError as error:
+                fallback_reason = f"model_unavailable:{error}"
+            except DiagnosisParseError as error:
+                fallback_reason = f"parse:{error.reason}"
+            except Exception as error:  # noqa: BLE001 - 任何客户端异常都必须退化，不能中断学生作答
+                fallback_reason = f"model_error:{type(error).__name__}"
+            else:
                 if diagnosis.primary_code:
                     preferred_code = diagnosis.primary_code
                     model_evidence = diagnosis.quotes()
@@ -231,10 +243,6 @@ class ScaffoldService:
                         )
                 elif local.findings:
                     fallback_reason = "model_none_local_override"
-            except ScaffoldClientError as error:
-                fallback_reason = f"model_unavailable:{error}"
-            except DiagnosisParseError as error:
-                fallback_reason = f"parse:{error.reason}"
 
         # 模型明确判定“没有困难”时，客观规则（概念不足3个、链条不足3步）仍可兜底，
         # 避免模型漏诊；模型正常给出编码时不覆盖它的语义判断。
@@ -274,10 +282,13 @@ class ScaffoldService:
             model_question=model_question,
         )
 
+        # 只有本地同时命中该编码时，模板开场白才会引用学生原文；
+        # 模型单独判定的编码没有可靠引用点，不做强制引用，避免误伤合格反馈。
+        require_evidence = self.source == "real" and bool(model_evidence) and finding is not None
         guard = validate_feedback_text(
             message,
             evidence=evidence,
-            require_evidence=self.source == "real" and bool(model_evidence),
+            require_evidence=require_evidence,
         )
         if not guard.ok:
             fallback_reason = f"{fallback_reason}|guard:{guard.reason}" if fallback_reason else f"guard:{guard.reason}"
@@ -299,7 +310,7 @@ class ScaffoldService:
             code=decision.code,
             level=decision.level,
             message=message,
-            focus=model_focus,
+            focus=model_focus if model_focus and model_focus in message else "",
             evidence=tuple(evidence),
             source=self.source,
             reason=decision.reason,
@@ -340,10 +351,14 @@ def build_scaffold_service(
         return ScaffoldService(client=None, source=raw)
     try:
         client = build_diagnosis_client("real", config=config)
-    except Exception:  # noqa: BLE001 - 未配置密钥时自动退化为模拟反馈
-        return ScaffoldService(client=None, source="mock")
+    except Exception as error:  # noqa: BLE001 - 未配置密钥时自动退化为模拟反馈
+        return ScaffoldService(
+            client=None,
+            source="mock",
+            build_error=f"{type(error).__name__}: {error}",
+        )
     if client is None:
-        return ScaffoldService(client=None, source="mock")
+        return ScaffoldService(client=None, source="mock", build_error="client_not_configured")
     return ScaffoldService(client=client, source="real")
 
 

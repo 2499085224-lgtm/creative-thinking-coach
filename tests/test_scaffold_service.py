@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from types import SimpleNamespace
 
 from src.scaffold.client import ScriptedDiagnosisClient
 from src.scaffold.library import NOT_PERMITTED_NOTICE, TOO_SHORT_NOTICE
@@ -207,6 +208,27 @@ class ModelServiceTest(unittest.TestCase):
         )
         self.assertEqual(result.message, NOT_PERMITTED_NOTICE)
         self.assertEqual(client.calls, [])
+
+
+    def test_unexpected_client_error_falls_back(self) -> None:
+        class BrokenClient:
+            model_name = "broken"
+
+            def complete(self, messages, **kwargs):  # type: ignore[no-untyped-def]
+                raise RuntimeError("network exploded")
+
+        service = ScaffoldService(client=BrokenClient(), source="real")  # type: ignore[arg-type]
+        result = service.assess(
+            module="logic", answer_text=ANSWER, state=PolicyState(module="logic")
+        )
+        self.assertIn("model_error:RuntimeError", result.fallback_reason)
+        self.assertIn("苹果切开", result.message)
+
+    def test_real_source_without_key_reports_build_error(self) -> None:
+        service = build_scaffold_service("real", config=SimpleNamespace(api_key=""))
+        self.assertEqual(service.source, "mock")
+        # create_client 未配置密钥时会抛 ConfigError，工厂必须降级并记录原因。
+        self.assertNotEqual(service.build_error, "")
 
 
 if __name__ == "__main__":

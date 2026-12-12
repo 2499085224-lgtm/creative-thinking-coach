@@ -9,6 +9,7 @@ import csv
 import io
 import json
 import re
+import shutil
 import sqlite3
 import uuid
 import os
@@ -53,7 +54,7 @@ EVENT_TYPES = frozenset(
         "stage_complete",
     }
 )
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _ANALYSIS_TYPES = frozenset(
     {
         "question_initial",
@@ -235,8 +236,10 @@ class TrainingDatabase:
         conn = sqlite3.connect(
             str(self._db_path),
             detect_types=sqlite3.PARSE_DECLTYPES,
+            timeout=30,
         )
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         try:
@@ -252,9 +255,48 @@ class TrainingDatabase:
     # 初始化
     # ------------------------------------------------------------------ #
 
-    def init_database(self) -> None:
-        """按版本迁移初始化数据库；多次运行不会破坏已有数据。"""
+    def _backup_if_upgrade_needed(self) -> None:
+        """迁移前备份旧数据库；只读探测，失败不阻塞启动。"""
 
+        path = self._db_path
+        if not path.exists() or path.stat().st_size == 0:
+            return
+        try:
+            probe = sqlite3.connect(str(path))
+            try:
+                has_table = probe.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'schema_migrations'"
+                ).fetchone()
+                if has_table is None:
+                    return
+                current = int(
+                    probe.execute(
+                        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
+                    ).fetchone()[0]
+                )
+            finally:
+                probe.close()
+        except sqlite3.DatabaseError:
+            return
+        if current >= SCHEMA_VERSION:
+            return
+        backup = path.with_name(f"{path.stem}.backup-v{current}.db")
+        if backup.exists():
+            return
+        try:
+            shutil.copy2(path, backup)
+        except OSError:
+            pass
+
+    def init_database(self) -> None:
+        """按版本迁移初始化数据库；多次运行不会破坏已有数据。
+
+        升级已有数据库前会在同目录留下 ``*.backup-v{旧版本}.db``，
+        迁移失败时可据此人工恢复。
+        """
+
+        self._backup_if_upgrade_needed()
         base_ddl = """
         CREATE TABLE IF NOT EXISTS students (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -378,6 +420,175 @@ class TrainingDatabase:
             ON stage_instances(session_id, module, status);
         """
 
+        research_ddl = """
+        CREATE TABLE IF NOT EXISTS studies (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'draft',
+            config_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS batches (
+            id TEXT PRIMARY KEY,
+            study_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (study_id) REFERENCES studies(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_batches_study
+            ON batches(study_id);
+
+        CREATE TABLE IF NOT EXISTS participants (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            study_id TEXT NOT NULL,
+            participant_code TEXT NOT NULL,
+            batch_id TEXT,
+            group_name TEXT NOT NULL DEFAULT 'unassigned',
+            student_id INTEGER,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            UNIQUE (study_id, participant_code),
+            FOREIGN KEY (study_id) REFERENCES studies(id),
+            FOREIGN KEY (batch_id) REFERENCES batches(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_participants_study_group
+            ON participants(study_id, group_name);
+
+        CREATE TABLE IF NOT EXISTS research_runs (
+            id TEXT PRIMARY KEY,
+            study_id TEXT NOT NULL,
+            participant_id INTEGER NOT NULL,
+            phase TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            group_name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'in_progress',
+            scenario_title TEXT NOT NULL DEFAULT '',
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            config_json TEXT NOT NULL DEFAULT '{}',
+            FOREIGN KEY (study_id) REFERENCES studies(id),
+            FOREIGN KEY (participant_id) REFERENCES participants(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_runs_study_phase
+            ON research_runs(study_id, phase);
+        CREATE INDEX IF NOT EXISTS idx_runs_participant
+            ON research_runs(participant_id);
+
+        CREATE TABLE IF NOT EXISTS research_responses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            step_key TEXT NOT NULL,
+            attempt_number INTEGER NOT NULL DEFAULT 1,
+            answer_text TEXT NOT NULL DEFAULT '',
+            duration_seconds REAL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (run_id) REFERENCES research_runs(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_responses_run_step
+            ON research_responses(run_id, step_key);
+
+        CREATE TABLE IF NOT EXISTS research_hints (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            step_key TEXT NOT NULL,
+            difficulty_code TEXT NOT NULL DEFAULT '',
+            level INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            focus TEXT NOT NULL DEFAULT '',
+            answer_fingerprint TEXT NOT NULL DEFAULT '',
+            evidence_json TEXT NOT NULL DEFAULT '[]',
+            source TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            fallback_reason TEXT NOT NULL DEFAULT '',
+            model_name TEXT NOT NULL DEFAULT '',
+            prompt_version TEXT NOT NULL DEFAULT '',
+            policy_version TEXT NOT NULL DEFAULT '',
+            latency_ms REAL,
+            detector_json TEXT NOT NULL DEFAULT '{}',
+            requested_more INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (run_id) REFERENCES research_runs(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_hints_run_step
+            ON research_hints(run_id, step_key);
+
+        CREATE TABLE IF NOT EXISTS research_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            event_key TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            step_key TEXT NOT NULL DEFAULT '',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            UNIQUE (run_id, event_key),
+            FOREIGN KEY (run_id) REFERENCES research_runs(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_research_events_run
+            ON research_events(run_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS rubric_versions (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            version TEXT NOT NULL,
+            dimensions_json TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            UNIQUE (name, version)
+        );
+
+        CREATE TABLE IF NOT EXISTS score_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            participant_id INTEGER NOT NULL,
+            rubric_id TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            dimension TEXT NOT NULL,
+            score REAL NOT NULL,
+            rater_type TEXT NOT NULL,
+            rater_id TEXT NOT NULL,
+            blind_group TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            detail_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            UNIQUE (run_id, rubric_id, dimension, rater_type, rater_id),
+            FOREIGN KEY (run_id) REFERENCES research_runs(id),
+            FOREIGN KEY (participant_id) REFERENCES participants(id),
+            FOREIGN KEY (rubric_id) REFERENCES rubric_versions(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_scores_run
+            ON score_items(run_id);
+
+        CREATE TABLE IF NOT EXISTS score_arbitrations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            dimension TEXT NOT NULL,
+            rater_a TEXT NOT NULL,
+            score_a REAL,
+            rater_b TEXT NOT NULL,
+            score_b REAL,
+            final_score REAL NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            arbiter TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            UNIQUE (run_id, dimension),
+            FOREIGN KEY (run_id) REFERENCES research_runs(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target_type TEXT NOT NULL DEFAULT '',
+            target_id TEXT NOT NULL DEFAULT '',
+            detail_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+        """
+
         with self._connect() as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS schema_migrations ("
@@ -429,6 +640,14 @@ class TrainingDatabase:
                 conn.execute(
                     "INSERT OR IGNORE INTO schema_migrations "
                     "(version, applied_at) VALUES (3, ?)",
+                    (_utc_now(),),
+                )
+            if 4 not in applied_versions:
+                # v4 只新增研究表格，不改动 v1-v3 的训练数据表，旧库可原地升级。
+                conn.executescript(research_ddl)
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations "
+                    "(version, applied_at) VALUES (4, ?)",
                     (_utc_now(),),
                 )
 

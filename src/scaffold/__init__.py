@@ -11,7 +11,14 @@ from src.scaffold.difficulties import (
     is_valid_code,
     level_label,
 )
-from src.scaffold.policy import Decision, PolicyState, PriorHint, ScaffoldPolicy
+from src.scaffold.policy import (
+    POLICY_VERSION,
+    Decision,
+    PolicyState,
+    PriorHint,
+    ScaffoldPolicy,
+    answer_fingerprint,
+)
 from src.scaffold.service import ScaffoldResult, ScaffoldService, build_scaffold_service
 
 __all__ = [
@@ -24,10 +31,12 @@ __all__ = [
     "difficulties_for",
     "is_valid_code",
     "level_label",
+    "POLICY_VERSION",
     "Decision",
     "PolicyState",
     "PriorHint",
     "ScaffoldPolicy",
+    "answer_fingerprint",
     "ScaffoldResult",
     "ScaffoldService",
     "build_scaffold_service",
