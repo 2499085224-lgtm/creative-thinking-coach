@@ -13,9 +13,10 @@ import csv
 import io
 import json
 import re
+import secrets
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -37,6 +38,7 @@ from src.research.models import (
     ScoreItem,
     Study,
     StudyStats,
+    Submission,
 )
 from src.research.rubrics import DEFAULT_RUBRICS, Rubric, rubric_from_row
 from src.scaffold.policy import PolicyState, PriorHint, answer_fingerprint
@@ -92,6 +94,14 @@ class ScoreValidationError(ResearchError):
     """评分不合法。"""
 
 
+class SubmissionConflictError(ResearchError):
+    """同一参与者已有不同内容的交卷快照。"""
+
+
+class EntryCodeLockedError(ResearchError):
+    """参与码连续输错，已临时锁定。"""
+
+
 def validate_participant_code(raw: str) -> str:
     code = (raw or "").strip().upper()
     if not code:
@@ -119,6 +129,7 @@ def _row_to_study(row: sqlite3.Row) -> Study:
         config=_loads(row["config_json"], {}),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        external_id=(row["external_id"] or "") if "external_id" in row.keys() else "",
     )
 
 
@@ -133,6 +144,7 @@ def _row_to_batch(row: sqlite3.Row) -> Batch:
 
 
 def _row_to_participant(row: sqlite3.Row) -> Participant:
+    keys = row.keys()
     return Participant(
         id=int(row["id"]),
         study_id=row["study_id"],
@@ -142,6 +154,9 @@ def _row_to_participant(row: sqlite3.Row) -> Participant:
         student_id=row["student_id"],
         note=row["note"],
         created_at=row["created_at"],
+        mode=(row["mode"] or "demo") if "mode" in keys else "demo",
+        task_version=(row["task_version"] or "") if "task_version" in keys else "",
+        has_entry_code=bool(row["entry_hash"]) if "entry_hash" in keys else False,
     )
 
 
@@ -194,6 +209,26 @@ def _row_to_hint(row: sqlite3.Row) -> HintRecord:
         detector=_loads(row["detector_json"], {}),
         requested_more=bool(row["requested_more"]),
         created_at=row["created_at"],
+    )
+
+
+def _row_to_submission(row: sqlite3.Row) -> Submission:
+    return Submission(
+        id=row["id"],
+        study_id=row["study_id"],
+        participant_id=int(row["participant_id"]),
+        batch_id=row["batch_id"],
+        group_name=row["group_name"],
+        mode=row["mode"],
+        schema_version=row["schema_version"],
+        app_version=row["app_version"],
+        created_at=row["created_at"],
+        completed_at=row["completed_at"],
+        status=row["status"],
+        payload_sha256=row["payload_sha256"],
+        payload_json=row["payload_json"],
+        download_count=int(row["download_count"]),
+        last_downloaded_at=row["last_downloaded_at"],
     )
 
 
@@ -292,6 +327,7 @@ class ResearchStore:
         *,
         description: str = "",
         config: Mapping[str, Any] | None = None,
+        external_id: str = "",
         actor: str = "researcher",
     ) -> Study:
         title = (title or "").strip()
@@ -299,10 +335,11 @@ class ResearchStore:
             raise ResearchValidationError("研究名称不能为空。")
         if len(title) > 120:
             raise ResearchValidationError("研究名称不应超过 120 个字符。")
+        external = (external_id or "").strip()[:80]
         study_id = uuid.uuid4().hex
         now = _utc_now()
         default_config = {
-            "support_condition": "ai",  # ai | no_ai
+            "support_condition": "by_group",  # by_group | ai | no_ai
             "scaffold_source": "mock",  # mock | real | template | off
             "phases": ["pretest", "training", "posttest"],
             "pretest_task": "apple_browning",
@@ -312,10 +349,24 @@ class ResearchStore:
         if config:
             default_config.update(dict(config))
         with self._connect() as conn:
+            if external:
+                clash = conn.execute(
+                    "SELECT id FROM studies WHERE external_id = ?", (external,)
+                ).fetchone()
+                if clash is not None:
+                    raise ResearchValidationError(f"研究编号 {external} 已存在。")
             conn.execute(
                 "INSERT INTO studies (id, title, description, status, config_json, "
-                "created_at, updated_at) VALUES (?, ?, ?, 'draft', ?, ?, ?)",
-                (study_id, title, description[:2000], _json(default_config), now, now),
+                "created_at, updated_at, external_id) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?)",
+                (
+                    study_id,
+                    title,
+                    description[:2000],
+                    _json(default_config),
+                    now,
+                    now,
+                    external,
+                ),
             )
             self._audit(
                 conn,
@@ -323,10 +374,47 @@ class ResearchStore:
                 "study.create",
                 target_type="study",
                 target_id=study_id,
-                detail={"title": title},
+                detail={"title": title, "external_id": external},
             )
             row = self._study_or_raise(conn, study_id)
         return _row_to_study(row)
+
+    def find_study_by_external_id(self, external_id: str) -> Study | None:
+        value = (external_id or "").strip()[:80]
+        if not value:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM studies WHERE external_id = ?", (value,)
+            ).fetchone()
+        return _row_to_study(row) if row else None
+
+    def ensure_batch(self, study_id: str, label: str, *, note: str = "") -> Batch:
+        """按批次名称查找，不存在才创建（导入编号表可重复执行）。"""
+
+        existing = self.find_batch(study_id, label)
+        if existing is not None:
+            return existing
+        return self.create_batch(study_id, label, note=note)
+
+    def find_batch(self, study_id: str, label: str) -> Batch | None:
+        value = (label or "").strip()
+        if not value:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM batches WHERE study_id = ? AND label = ? "
+                "ORDER BY created_at LIMIT 1",
+                (study_id, value[:80]),
+            ).fetchone()
+        return _row_to_batch(row) if row else None
+
+    def get_batch(self, batch_id: str) -> Batch | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM batches WHERE id = ?", (batch_id,)
+            ).fetchone()
+        return _row_to_batch(row) if row else None
 
     def update_study(
         self,
@@ -426,11 +514,16 @@ class ResearchStore:
         group_name: str = "unassigned",
         student_id: int | None = None,
         note: str = "",
+        mode: str = "demo",
+        task_version: str = "v1",
+        entry_hash: str = "",
         actor: str = "researcher",
     ) -> Participant:
         code = validate_participant_code(participant_code)
         if group_name not in GROUPS:
             raise ResearchValidationError("分组只能是 experiment/control/unassigned。")
+        if mode not in {"formal", "rehearsal", "demo"}:
+            raise ResearchValidationError("模式只能是 formal/rehearsal/demo。")
         now = _utc_now()
         with self._connect() as conn:
             self._study_or_raise(conn, study_id)
@@ -447,12 +540,29 @@ class ResearchStore:
             ).fetchone()
             if existing is not None:
                 raise DuplicateParticipantError(f"参与者编号 {code} 已存在。")
+            if entry_hash:
+                clash = conn.execute(
+                    "SELECT id FROM participants WHERE entry_hash = ?", (entry_hash,)
+                ).fetchone()
+                if clash is not None:
+                    raise ResearchValidationError("该参与码已被其他参与者使用。")
             try:
                 cursor = conn.execute(
                     "INSERT INTO participants (study_id, participant_code, batch_id, "
-                    "group_name, student_id, note, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (study_id, code, batch_id, group_name, student_id, note[:300], now),
+                    "group_name, student_id, note, created_at, mode, task_version, "
+                    "entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        study_id,
+                        code,
+                        batch_id,
+                        group_name,
+                        student_id,
+                        note[:300],
+                        now,
+                        mode,
+                        (task_version or "v1")[:20],
+                        entry_hash or None,
+                    ),
                 )
             except sqlite3.IntegrityError as error:
                 raise DuplicateParticipantError(f"参与者编号 {code} 已存在。") from error
@@ -463,7 +573,48 @@ class ResearchStore:
                 "participant.add",
                 target_type="participant",
                 target_id=str(participant_id),
-                detail={"code": code},
+                detail={"code": code, "mode": mode, "has_entry_code": bool(entry_hash)},
+            )
+            row = self._participant_or_raise(conn, participant_id)
+        return _row_to_participant(row)
+
+    def find_participant_by_entry_hash(self, entry_hash: str) -> Participant | None:
+        value = (entry_hash or "").strip()
+        if not value:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM participants WHERE entry_hash = ?", (value,)
+            ).fetchone()
+        return _row_to_participant(row) if row else None
+
+    def set_entry_code(
+        self, participant_id: int, entry_hash: str, *, actor: str = "researcher"
+    ) -> Participant:
+        """给已存在的参与者补发参与码；不会重置任何作答进度。"""
+
+        value = (entry_hash or "").strip()
+        if not value:
+            raise ResearchValidationError("参与码摘要不能为空。")
+        with self._connect() as conn:
+            participant = self._participant_or_raise(conn, participant_id)
+            clash = conn.execute(
+                "SELECT id FROM participants WHERE entry_hash = ? AND id != ?",
+                (value, participant_id),
+            ).fetchone()
+            if clash is not None:
+                raise ResearchValidationError("该参与码已被其他参与者使用。")
+            conn.execute(
+                "UPDATE participants SET entry_hash = ? WHERE id = ?",
+                (value, participant_id),
+            )
+            self._audit(
+                conn,
+                actor,
+                "participant.entry_code",
+                target_type="participant",
+                target_id=str(participant_id),
+                detail={"code": participant["participant_code"]},
             )
             row = self._participant_or_raise(conn, participant_id)
         return _row_to_participant(row)
@@ -1427,6 +1578,249 @@ class ResearchStore:
             total_runs=total,
         )
 
+    # ------------------------------------------------------------------ #
+    # 学生会话（并发锁）与参与码登录保护
+    # ------------------------------------------------------------------ #
+    def active_session_count(
+        self, participant_id: int, *, stale_seconds: int = 1200
+    ) -> int:
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=max(60, stale_seconds))
+        ).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM participant_sessions "
+                "WHERE participant_id = ? AND revoked_at IS NULL "
+                "AND last_seen_at >= ?",
+                (participant_id, cutoff),
+            ).fetchone()
+        return int(row["n"])
+
+    def create_participant_session(
+        self, participant_id: int, token_hash: str
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            self._participant_or_raise(conn, participant_id)
+            conn.execute(
+                "INSERT INTO participant_sessions (participant_id, token_hash, "
+                "created_at, last_seen_at) VALUES (?, ?, ?, ?)",
+                (participant_id, token_hash, now, now),
+            )
+
+    def touch_participant_session(self, token_hash: str) -> int | None:
+        """刷新会话；返回 participant_id，令牌无效则返回 None。"""
+
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT participant_id FROM participant_sessions "
+                "WHERE token_hash = ? AND revoked_at IS NULL",
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE participant_sessions SET last_seen_at = ? "
+                "WHERE token_hash = ? AND revoked_at IS NULL",
+                (now, token_hash),
+            )
+        return int(row["participant_id"])
+
+    def revoke_session(self, token_hash: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE participant_sessions SET revoked_at = ? "
+                "WHERE token_hash = ? AND revoked_at IS NULL",
+                (_utc_now(), token_hash),
+            )
+
+    def revoke_other_sessions(self, participant_id: int, keep_token_hash: str) -> int:
+        now = _utc_now()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE participant_sessions SET revoked_at = ? "
+                "WHERE participant_id = ? AND token_hash != ? AND revoked_at IS NULL",
+                (now, participant_id, keep_token_hash),
+            )
+        return int(cursor.rowcount)
+
+    def entry_lock_state(self, code_hash: str) -> tuple[int, str | None]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT failures, locked_until FROM entry_attempts WHERE code_hash = ?",
+                (code_hash,),
+            ).fetchone()
+        if row is None:
+            return 0, None
+        return int(row["failures"]), row["locked_until"]
+
+    def is_entry_locked(self, code_hash: str) -> bool:
+        _, locked_until = self.entry_lock_state(code_hash)
+        if not locked_until:
+            return False
+        try:
+            return datetime.fromisoformat(locked_until) > datetime.now(timezone.utc)
+        except ValueError:
+            return False
+
+    def register_entry_failure(
+        self,
+        code_hash: str,
+        *,
+        max_failures: int = 5,
+        lock_seconds: int = 60,
+    ) -> tuple[int, str | None]:
+        """记录一次错误尝试；达到阈值后锁定一段时间。"""
+
+        now = datetime.now(timezone.utc)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT failures FROM entry_attempts WHERE code_hash = ?",
+                (code_hash,),
+            ).fetchone()
+            failures = int(row["failures"]) + 1 if row else 1
+            locked_until = (
+                (now + timedelta(seconds=lock_seconds)).isoformat(timespec="seconds")
+                if failures >= max_failures
+                else None
+            )
+            conn.execute(
+                "INSERT INTO entry_attempts (code_hash, failures, locked_until, "
+                "updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(code_hash) DO UPDATE SET failures = excluded.failures, "
+                "locked_until = excluded.locked_until, updated_at = excluded.updated_at",
+                (code_hash, failures, locked_until, now.isoformat(timespec="seconds")),
+            )
+        return failures, locked_until
+
+    def clear_entry_failures(self, code_hash: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM entry_attempts WHERE code_hash = ?", (code_hash,))
+
+    # ------------------------------------------------------------------ #
+    # 交卷快照与上传记录
+    # ------------------------------------------------------------------ #
+    def save_submission(
+        self,
+        *,
+        submission_id: str,
+        study_id: str,
+        participant_id: int,
+        batch_id: str | None,
+        group_name: str,
+        mode: str,
+        schema_version: str,
+        app_version: str,
+        completed_at: str,
+        status: str,
+        payload_sha256: str,
+        payload_json: str,
+    ) -> Submission:
+        now = _utc_now()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM submissions WHERE participant_id = ?",
+                (participant_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing["payload_sha256"] == payload_sha256:
+                    return _row_to_submission(existing)
+                raise SubmissionConflictError(
+                    "该参与者已有交卷快照，且内容不同；不会覆盖原始记录。"
+                )
+            conn.execute(
+                "INSERT INTO submissions (id, study_id, participant_id, batch_id, "
+                "group_name, mode, schema_version, app_version, created_at, "
+                "completed_at, status, payload_sha256, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    submission_id,
+                    study_id,
+                    participant_id,
+                    batch_id,
+                    group_name,
+                    mode,
+                    schema_version,
+                    app_version,
+                    now,
+                    completed_at,
+                    status,
+                    payload_sha256,
+                    payload_json,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM submissions WHERE id = ?", (submission_id,)
+            ).fetchone()
+        return _row_to_submission(row)
+
+    def get_submission(self, submission_id: str) -> Submission | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM submissions WHERE id = ?", (submission_id,)
+            ).fetchone()
+        return _row_to_submission(row) if row else None
+
+    def submission_for_participant(self, participant_id: int) -> Submission | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM submissions WHERE participant_id = ?",
+                (participant_id,),
+            ).fetchone()
+        return _row_to_submission(row) if row else None
+
+    def record_download(self, submission_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE submissions SET download_count = download_count + 1, "
+                "last_downloaded_at = ? WHERE id = ?",
+                (_utc_now(), submission_id),
+            )
+
+    def record_upload_attempt(
+        self,
+        submission_id: str,
+        *,
+        ok: bool,
+        http_status: int | None = None,
+        receipt: Mapping[str, Any] | None = None,
+        error: str = "",
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO submission_uploads (submission_id, attempted_at, ok, "
+                "http_status, receipt_json, error) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    submission_id,
+                    _utc_now(),
+                    1 if ok else 0,
+                    http_status,
+                    _json(dict(receipt or {})),
+                    (error or "")[:500],
+                ),
+            )
+
+    def upload_attempts(self, submission_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM submission_uploads WHERE submission_id = ? ORDER BY id",
+                (submission_id,),
+            ).fetchall()
+        return [
+            {
+                "attempted_at": row["attempted_at"],
+                "ok": bool(row["ok"]),
+                "http_status": row["http_status"],
+                "receipt": _loads(row["receipt_json"], {}),
+                "error": row["error"],
+            }
+            for row in rows
+        ]
+
+    # ------------------------------------------------------------------ #
+    # 导出（研究者/离线分析）
+    # ------------------------------------------------------------------ #
     def export_rows(self, study_id: str) -> list[dict[str, Any]]:
         """导出为扁平行；每行一个运行，文本回答与评分以 JSON 聚合。"""
 
@@ -1604,6 +1998,8 @@ __all__ = [
     "DuplicateParticipantError",
     "ResearchValidationError",
     "ScoreValidationError",
+    "SubmissionConflictError",
+    "EntryCodeLockedError",
     "ResearchStore",
     "validate_participant_code",
     "PHASE_LABELS",

@@ -27,18 +27,23 @@ def _demo_at_logic(nodes: list[str] | None = None) -> AppTest:
 
 
 class WelcomePageTest(unittest.TestCase):
-    def test_welcome_offers_demo_and_research_entry(self) -> None:
+    def test_welcome_offers_entry_code_only(self) -> None:
         at = _app().run()
         self.assertFalse(at.exception)
         labels = [button.label for button in at.button]
-        self.assertIn("直接体验（约 8 分钟）", labels)
-        self.assertTrue(any("思维实验室" in block.value for block in at.markdown))
+        self.assertIn("进入实验", labels)
+        self.assertNotIn("直接体验（约 8 分钟）", labels)
+        self.assertTrue(any("参与者入口" in block.value for block in at.markdown))
+        self.assertFalse(any("研究者控制台" in block.value for block in at.markdown))
 
 
 class DemoFlowTest(unittest.TestCase):
     def test_demo_entry_shows_concept_stage(self) -> None:
-        at = _app().run()
-        at.button[0].click().run()
+        at = _app()
+        at.session_state["mode"] = "demo"
+        at.session_state["stage"] = "training"
+        at.session_state["training_run"] = "demo"
+        at.run()
         self.assertFalse(at.exception)
         self.assertTrue(any("概念发散" in block.value for block in at.markdown))
         self.assertTrue(any(area.label == "写下你的想法" for area in at.text_area))

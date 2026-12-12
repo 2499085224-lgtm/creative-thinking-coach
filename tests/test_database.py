@@ -1059,9 +1059,9 @@ class SchemaMigrationTest(unittest.TestCase):
             ]
 
     def test_initialization_records_versions_and_is_idempotent(self) -> None:
-        self.assertEqual(self._versions(), [1, 2, 3, 4])
+        self.assertEqual(self._versions(), [1, 2, 3, 4, 5])
         self._db.init_database()
-        self.assertEqual(self._versions(), [1, 2, 3, 4])
+        self.assertEqual(self._versions(), [1, 2, 3, 4, 5])
 
         with self._db._connect() as conn:
             tables = {
@@ -1102,7 +1102,7 @@ class SchemaMigrationTest(unittest.TestCase):
 
         progress = self._db.load_session_progress(session_id)
         self.assertEqual(progress.initial_answer, "旧版学生回答")
-        self.assertEqual(self._versions(), [1, 2, 3, 4])
+        self.assertEqual(self._versions(), [1, 2, 3, 4, 5])
         with self._db._connect() as conn:
             count = conn.execute(
                 "SELECT COUNT(*) AS count FROM training_events"

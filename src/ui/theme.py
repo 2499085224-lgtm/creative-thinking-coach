@@ -153,6 +153,15 @@ hr {{ border-color: var(--line); }}
 [data-testid="stForm"] [data-testid="stBaseButton-primaryFormSubmit"]:hover {{
   background: var(--brand-hover); border-color: var(--brand-hover); color: #fff;
 }}
+.stDownloadButton > button[kind="primary"],
+[data-testid="stDownloadButton"] [data-testid="stBaseButton-primary"] {{
+  background: var(--brand); border-color: var(--brand); color: #fff;
+  box-shadow: 0 6px 16px rgba(79,70,229,.22);
+}}
+.stDownloadButton > button[kind="primary"]:hover,
+[data-testid="stDownloadButton"] [data-testid="stBaseButton-primary"]:hover {{
+  background: var(--brand-hover); border-color: var(--brand-hover); color: #fff;
+}}
 .stButton > button[kind="tertiary"] {{ border-color: transparent; background: transparent; box-shadow: none; color: var(--muted); }}
 .stButton > button[kind="tertiary"]:hover {{ background: #F1F5F9; color: var(--ink); }}
 .stButton > button:disabled {{ opacity: .45; box-shadow: none; }}
@@ -327,6 +336,16 @@ details[data-testid="stExpander"] summary:hover {{ color: var(--brand); }}
 .finish .meta {{ margin-top: 18px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }}
 .recap {{ max-width: 640px; margin: 14px auto 0; padding: 14px 18px; border: 1px solid var(--line); border-radius: 14px; background: #fff; box-shadow: var(--shadow-sm); }}
 .recap-t {{ font-size: 12px; font-weight: 700; color: var(--brand); margin-bottom: 8px; }}
+.done-stats {{ max-width: 640px; margin: 16px auto 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }}
+.data-card {{ background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; box-shadow: var(--shadow-sm); }}
+.data-card .k {{ font-size: 12px; color: var(--muted); }}
+.data-card .v {{ font-size: 20px; font-weight: 760; color: var(--ink); margin-top: 3px; }}
+.ok-line {{ max-width: 640px; margin: 14px auto 0; padding: 10px 14px; border-radius: 12px; background: #EDFAF3; border: 1px solid #C8EBD8; color: #137A4B; font-size: 13px; text-align: center; }}
+.done-title {{ max-width: 640px; margin: 24px auto 8px; font-size: 16px; font-weight: 760; color: var(--ink); }}
+.done-note {{ max-width: 640px; margin: 0 auto 10px; }}
+@media (max-width: 560px) {{
+  .done-stats {{ grid-template-columns: repeat(2, 1fr); }}
+}}
 
 /* ---- 研究者端 ---- */
 section[data-testid="stSidebar"] {{

@@ -35,6 +35,16 @@ class Study:
     config: Mapping[str, Any]
     created_at: str
     updated_at: str
+    external_id: str = ""
+
+
+@dataclass(frozen=True)
+class ParticipantSession:
+    id: int
+    participant_id: int
+    created_at: str
+    last_seen_at: str
+    revoked_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +66,28 @@ class Participant:
     student_id: int | None
     note: str
     created_at: str
+    mode: str = "demo"
+    task_version: str = ""
+    has_entry_code: bool = False
+
+
+@dataclass(frozen=True)
+class Submission:
+    id: str
+    study_id: str
+    participant_id: int
+    batch_id: str | None
+    group_name: str
+    mode: str
+    schema_version: str
+    app_version: str
+    created_at: str
+    completed_at: str
+    status: str
+    payload_sha256: str
+    payload_json: str
+    download_count: int = 0
+    last_downloaded_at: str | None = None
 
 
 @dataclass(frozen=True)

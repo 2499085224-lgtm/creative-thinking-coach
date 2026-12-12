@@ -11,10 +11,15 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 import sys
 import time
+import urllib.error
+import urllib.request
+import uuid
 from pathlib import Path
+from datetime import datetime, timezone
 
 import streamlit as st
 
@@ -23,7 +28,15 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import get_settings  # noqa: E402
+from src.research import access  # noqa: E402
+from src.research.codes import load_or_create_pepper  # noqa: E402
 from src.research.store import ResearchStore  # noqa: E402
+from src.research.submission import (  # noqa: E402
+    collect as collect_submission,
+    finalize as finalize_submission,
+    package_filename,
+    package_text,
+)
 from src.research.textstats import analyze_concepts  # noqa: E402
 from src.scaffold.difficulties import code_label, level_label  # noqa: E402
 from src.scaffold.policy import PolicyState, PriorHint, answer_fingerprint  # noqa: E402
@@ -67,6 +80,21 @@ def _research_db_path() -> str:
     return str(PROJECT_ROOT / "data" / "research.db")
 
 
+def _now() -> str:
+    """UTC ISO 时间戳，用于会话起点与阶段计时。"""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@st.cache_resource(show_spinner=False)
+def _entry_pepper() -> str:
+    """参与码哈希密钥：优先环境变量，否则生成到 data/entry_pepper.txt。"""
+
+    raw = os.getenv("CT_ENTRY_PEPPER", "").strip()
+    if raw:
+        return raw
+    return load_or_create_pepper(PROJECT_ROOT / "data")
+
+
 # --------------------------------------------------------------------------- #
 # 基础设施
 # --------------------------------------------------------------------------- #
@@ -96,6 +124,19 @@ def _init_state() -> None:
         "demo_answers": {},       # module -> 已提交答案（跨阶段保留，便于回看）
         "stage_index": None,
         "demo_done": False,
+        # 单入口与数据回收
+        "token": None,
+        "pretest_order": None,
+        "item_index": 0,
+        "item_started": 0.0,
+        "stage_started": 0.0,
+        "stage_logged": set(),
+        "package": None,
+        "package_name": "",
+        "upload_state": None,
+        "downloaded": False,
+        "started_at": "",
+        "draft_saved": {},
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -108,6 +149,9 @@ def _reset(keep: str | None = None) -> None:
     for key in (
         "mode", "stage", "session", "training_run", "pretest_run", "posttest_run",
         "hint", "demo_stage", "demo_prior", "demo_answers", "stage_index", "demo_done",
+        "token", "pretest_order", "item_index", "item_started", "stage_started",
+        "stage_logged", "package", "package_name", "upload_state", "downloaded",
+        "started_at", "draft_saved",
     ):
         st.session_state.pop(key, None)
     # 文本输入框的 key 也一并清掉，避免下一轮看到上一轮内容
@@ -189,6 +233,12 @@ def _topbar(active_phase: int | None, *, show_phases: bool = True) -> None:
             )
     with exit_col:
         if st.button("退出", key="topbar_exit", type="tertiary", use_container_width=True):
+            token = st.session_state.get("token")
+            if token:
+                try:
+                    access.logout(_store(), token)
+                except Exception:  # noqa: BLE001 - 退出失败不应卡住页面
+                    pass
             _reset()
             st.rerun()
     st.markdown(
@@ -200,42 +250,130 @@ def _topbar(active_phase: int | None, *, show_phases: bool = True) -> None:
 # --------------------------------------------------------------------------- #
 # 欢迎页
 # --------------------------------------------------------------------------- #
+def _enter_session(store: ResearchStore, result) -> None:
+    participant = result.participant
+    session = {
+        "study_id": participant.study_id,
+        "participant_id": participant.id,
+        "code": participant.participant_code,
+        "group": participant.group_name,
+        "mode": participant.mode,
+        "token": result.token,
+        "session_token_hash": access.session_token_hash(result.token or ""),
+    }
+    st.session_state.mode = "research"
+    st.session_state.session = session
+    st.session_state.token = result.token
+    st.session_state.started_at = _now()
+    stage, _ = _resolve_stage(store, session)
+    st.session_state.stage = stage
+    _goto_stage_start(stage)
+
+
+def _goto_stage_start(stage: str) -> None:
+    """进入新阶段时重置单页内的项目进度与计时。"""
+
+    st.session_state.item_index = 0
+    st.session_state.item_started = time.time()
+    st.session_state.stage_started = time.time()
+    st.session_state.package = None
+
+
 def _research_entry() -> None:
     store = _store()
-    studies = [study for study in store.list_studies() if study.status != "archived"]
     st.markdown(
         '<div class="entry-title">参与者入口</div>'
-        '<div class="entry-sub">使用研究者发放的编号进入。编号只用于匹配前测与后测。</div>',
+        '<div class="entry-sub">输入研究者发给你的参与码（形如 K7Q2-M9X4）。'
+        "编号只用于匹配前后测，不含姓名。</div>",
         unsafe_allow_html=True,
     )
-    if not studies:
-        T.notice("还没有已建立的研究。请研究者先在工作台创建研究并录入参与者编号。")
+    session = st.session_state.get("session")
+    if session and not session.get("study_id"):
+        # 兼容旧版本残留在 session_state 里的登录结构。
+        st.session_state.pop("session", None)
+        st.session_state.pop("token", None)
+        st.session_state.pop("stage", None)
+        session = None
+    if session:
+        group_label = {"experiment": "实验组", "control": "对照组"}.get(
+            session.get("group", ""), "未分组"
+        )
+        st.markdown(
+            f'<div class="entry-current">当前登录：编号 {T.esc(session.get("code", "—"))} · '
+            f"{group_label}</div>",
+            unsafe_allow_html=True,
+        )
+        col_continue, col_switch = st.columns([1, 1])
+        if col_continue.button("继续上次进度", type="primary", key="entry_continue",
+                               use_container_width=True):
+            stage, _ = _resolve_stage(store, session)
+            st.session_state.stage = stage
+            _goto_stage_start(stage)
+            st.rerun()
+        if col_switch.button("换一个编号", key="entry_switch", use_container_width=True):
+            _reset()
+            st.rerun()
         return
-    study = studies[0]
-    if len(studies) > 1:
-        options = {f"{item.title}（{item.id[:6]}）": item for item in studies}
-        study = options[st.selectbox("选择研究", list(options), key="welcome_study")]
+
     code = st.text_input(
-        "参与者编号", placeholder="例如 P001", max_chars=30, key="welcome_code"
+        "参与码",
+        placeholder="例如 K7Q2-M9X4",
+        max_chars=20,
+        key="entry_code_input",
+        label_visibility="collapsed",
     )
-    if st.button("进入研究", key="welcome_enter", use_container_width=True):
-        participant = store.find_participant(study.id, code.strip().upper())
-        if participant is None:
-            st.error("没有找到这个编号。请确认编号是否正确，或联系研究者。")
+    # “接管旧窗口”的确认要跨 rerun 生效：BUSY 状态持久化，按钮独立渲染。
+    busy_message = st.session_state.get("entry_busy_message")
+    if busy_message:
+        T.notice(busy_message)
+        if st.button("在这里继续（结束另一个窗口）", key="entry_force", use_container_width=True):
+            raw = (st.session_state.get("last_entry_code") or code or "").strip()
+            try:
+                forced = access.login(store, raw, _entry_pepper(), force=True)
+            except Exception:  # noqa: BLE001
+                forced = None
+            if forced is not None and forced.status == access.STATUS_OK and forced.participant is not None:
+                st.session_state.pop("entry_busy_message", None)
+                _enter_session(store, forced)
+                st.rerun()
+            st.error(forced.message if forced is not None else "暂时无法进入，请稍后重试。")
+
+    if st.button("进入实验", type="primary", key="entry_go", use_container_width=True):
+        raw = (code or "").strip()
+        if not raw:
+            st.warning("请先输入参与码。")
             return
-        st.session_state.mode = "research"
-        st.session_state.session = {
-            "study_id": study.id,
-            "participant_id": participant.id,
-            "code": participant.participant_code,
-            "group": participant.group_name,
-        }
-        stage, _ = _resolve_stage(store, st.session_state.session)
-        st.session_state.stage = stage
-        st.rerun()
+        st.session_state["last_entry_code"] = raw
+        try:
+            result = access.login(store, raw, _entry_pepper())
+        except Exception:  # noqa: BLE001 - 入口永不把内部异常暴露给学生
+            st.error("暂时无法进入，请稍后重试或联系研究者。")
+            return
+        if result.status == access.STATUS_OK and result.participant is not None:
+            st.session_state.pop("entry_busy_message", None)
+            _enter_session(store, result)
+            st.rerun()
+        elif result.status == access.STATUS_LOCKED:
+            st.error(result.message)
+        elif result.status == access.STATUS_BUSY:
+            st.session_state["entry_busy_message"] = result.message
+            st.rerun()
+        elif result.status == access.STATUS_MALFORMED:
+            st.error(result.message)
+        else:
+            st.error(result.message)
+            remaining = int(result.remaining_attempts or 0)
+            if remaining:
+                st.caption(f"还可以尝试 {remaining} 次。")
 
 
 def render_welcome() -> None:
+    # 内部演示只允许研究者通过 ?demo=1 打开；学生入口只保留参与码。
+    if st.query_params.get("demo") == "1" and st.session_state.mode is None:
+        st.session_state.mode = "demo"
+        st.session_state.stage = "training"
+        st.session_state.training_run = "demo"
+        st.rerun()
     left, right = st.columns([1.08, 0.92], gap="large", vertical_alignment="center")
     with left:
         st.markdown(f'<div style="margin-bottom:26px">{T.brand_block(size=30)}</div>', unsafe_allow_html=True)
@@ -258,14 +396,9 @@ def render_welcome() -> None:
             "</div>",
             unsafe_allow_html=True,
         )
-        if st.button("直接体验（约 8 分钟）", type="primary", key="demo_start"):
-            _reset()
-            st.session_state.mode = "demo"
-            st.session_state.stage = "training"
-            st.session_state.training_run = "demo"
-            st.rerun()
         st.markdown(
-            '<div class="wl-note">演示体验使用模拟 AI 回复，不会写入研究数据库。</div>',
+            '<div class="wl-note">大约需要 20–30 分钟，请在安静的环境里一次完成。'
+            "中途关闭页面时，用同一个参与码回来可以接着做。</div>",
             unsafe_allow_html=True,
         )
         with st.container(border=True):
@@ -273,23 +406,113 @@ def render_welcome() -> None:
     with right:
         st.markdown(f'<div class="wl-scene">{art.welcome_scene()}</div>', unsafe_allow_html=True)
         st.markdown(
-            '<div class="wl-note" style="text-align:center">你的作答只以编号形式保存，不含姓名。</div>',
+            '<div class="wl-note" style="text-align:center">你的作答只以参与码形式保存，不含姓名。</div>',
             unsafe_allow_html=True,
         )
 
 
 # --------------------------------------------------------------------------- #
-# 前测 / 后测
+# 前测 / 后测（三个独立项目）
 # --------------------------------------------------------------------------- #
-def _single_shot(
+PRETEST_ITEMS = {
+    "concept": {
+        "label": "项目 1 / 3 · 概念解释",
+        "title": "先说说：苹果切开后为什么会变色？",
+        "prompt": "把你想到的原因、涉及的物质或条件写下来。想到多少写多少，不要求句子完整。",
+        "placeholder": "例如：苹果里有某种物质，切开后接触空气……",
+        "min_chars": 15,
+        "height": 220,
+    },
+    "chain": {
+        "label": "项目 2 / 3 · 因果链",
+        "title": "把“苹果变色”的过程连成一条因果链",
+        "prompt": "一步一行，每一步写一个环节。只写你自己的推理，系统不会补写内容。",
+        "placeholder": "",
+        "min_chars": 2,
+        "height": 0,
+    },
+    "question": {
+        "label": "项目 3 / 3 · 科学提问",
+        "title": "围绕这个现象，提出一个可以探究的问题",
+        "prompt": "问题要能用观察或实验来回答，最好能说清楚“改变什么、观察什么”。",
+        "placeholder": "例如：不同品种的苹果切开后变色速度一样吗？",
+        "min_chars": 10,
+        "height": 180,
+    },
+}
+
+POSTTEST_ITEMS = {
+    "concept": {
+        "label": "项目 1 / 3 · 概念解释",
+        "title": "先说说：铁钉为什么会生锈？",
+        "prompt": "把你想到的原因、涉及的物质或条件写下来。想到多少写多少，不要求句子完整。",
+        "placeholder": "例如：铁钉放在潮湿的空气里……",
+        "min_chars": 15,
+        "height": 220,
+    },
+    "chain": {
+        "label": "项目 2 / 3 · 因果链",
+        "title": "把“铁钉生锈”的过程连成一条因果链",
+        "prompt": "一步一行，每一步写一个环节。只写你自己的推理，系统不会补写内容。",
+        "placeholder": "",
+        "min_chars": 2,
+        "height": 0,
+    },
+    "question": {
+        "label": "项目 3 / 3 · 科学提问",
+        "title": "围绕铁钉生锈，提出一个可以继续探究的问题",
+        "prompt": "问题要能用观察或实验来回答，最好能说清楚“改变什么、观察什么”。",
+        "placeholder": "例如：盐水会比清水更快让铁钉生锈吗？",
+        "min_chars": 10,
+        "height": 180,
+    },
+}
+
+ITEM_KIND = {"concept": "概念解释", "chain": "因果链", "question": "科学提问"}
+
+
+def _item_order(phase: str, run_id: str) -> list[str]:
+    if phase == "pretest":
+        cached = st.session_state.get("pretest_order")
+        if cached:
+            return list(cached)
+        order = ["concept", "chain", "question"]
+        seed = sum(ord(char) for char in (run_id or "seed"))
+        # 轻量确定性洗牌：同一参与者刷新后顺序不变，不同参与者大致均衡。
+        for index in range(len(order) - 1, 0, -1):
+            swap = (seed + index * 7) % (index + 1)
+            order[index], order[swap] = order[swap], order[index]
+        st.session_state.pretest_order = order
+        return order
+    return ["concept", "chain", "question"]
+
+
+def _track_draft(run_id: str, step_key: str, text: str) -> None:
+    """把学生修改过程按节流保存，供离线分析“每次修改”。"""
+
+    text = str(text or "")
+    if st.session_state.mode != "research" or len(text.strip()) < 5:
+        return
+    saved = st.session_state.draft_saved.get((run_id, step_key), (0.0, ""))
+    now = time.time()
+    last_at, last_text = saved
+    if text == last_text or now - last_at < 2.5:
+        return
+    store = _store()
+    step_label = step_key.split("_final")[0]
+    store.save_response(run_id, f"draft_{step_label}", text)
+    st.session_state.draft_saved[(run_id, step_key)] = (now, text)
+
+
+def _multi_shot(
     *,
     phase: str,
+    kicker: str,
     title: str,
     scenario_text: str,
-    prompt: str,
-    task_id: str,
-    next_stage: str,
     figure: str,
+    next_stage: str,
+    task_id: str,
 ) -> None:
     session = st.session_state.session
     store = _store()
@@ -297,47 +520,124 @@ def _single_shot(
         st.error("会话已失效，请返回首页重新进入。")
         return
 
+    run = store.start_or_resume_run(
+        session["study_id"], session["participant_id"], phase, task_id,
+        scenario_title=title,
+    )
+    st.session_state[f"{phase}_run"] = run.id
+    if not st.session_state.get("started_at"):
+        st.session_state.started_at = run.started_at
+    if "item_started" not in st.session_state or st.session_state.item_started == 0.0:
+        st.session_state.item_started = time.time()
+
+    order = _item_order(phase, run.id)
+    items = PRETEST_ITEMS if phase == "pretest" else POSTTEST_ITEMS
+
+    def step_key(module: str) -> str:
+        return f"{phase}_{module}_final"
+
+    saved = {module: store.latest_response(run.id, step_key(module)) for module in order}
+    resumed = st.session_state.get(f"{phase}_resume_run")
+    if resumed != run.id:
+        first_missing = next(
+            (position for position, module in enumerate(order) if saved[module] is None),
+            0,
+        )
+        st.session_state.item_index = first_missing
+        st.session_state[f"{phase}_resume_run"] = run.id
+        st.session_state.item_started = time.time()
+
+    index = int(st.session_state.get("item_index") or 0)
+    index = max(0, min(index, len(order) - 1))
+    module = order[index]
+    item = dict(items[module])
+    item["label"] = f"项目 {index + 1} / {len(order)} · {ITEM_KIND[module]}"
+    initial = saved[module].answer_text if saved[module] is not None else ""
+
+    st.markdown('<div class="phase-bar">' + "".join(
+        f'<span class="dot {"on" if position <= index else ""}"></span>'
+        for position in range(len(order))
+    ) + "</div>", unsafe_allow_html=True)
+
     left, right = st.columns([0.9, 1.1], gap="large")
     with left:
-        T.scenario(
-            title,
-            scenario_text,
-            tag="请先读一遍情境，再开始作答",
-            figure=figure,
-        )
-        T.task_box(prompt, title="这一次要完成")
-        T.notice("这一步没有 AI 提示，请独立完成。研究者只看你的真实想法。", good=True)
-    with right:
-        st.markdown('<div class="editor-head"><span class="lbl">你的回答</span>'
-                    '<span class="sl-muted">大概 10 分钟</span></div>', unsafe_allow_html=True)
-        answer = st.text_area(
-            "你的回答",
-            key=f"answer_{phase}",
-            height=330,
-            placeholder="可以分三小段写：先写概念，再写因果链，最后写问题。",
-            label_visibility="collapsed",
-        )
-        count = _char_count(answer)
+        T.scenario(title, scenario_text, tag="请先读一遍情境，再开始作答", figure=figure)
         st.markdown(
-            f'<div class="count-line"><span>已写 {count} 字</span>'
-            "<span>建议至少 40 字，把三部分都写到</span></div>",
+            f'<div class="task-box"><div class="t">{T.esc(item["label"])}</div>'
+            f'<div class="task-title">{T.esc(item["title"])}</div>'
+            f'<div class="b">{T.esc(item["prompt"])}</div></div>',
             unsafe_allow_html=True,
         )
-        if st.button("提交并继续", type="primary", use_container_width=True, key=f"submit_{phase}"):
-            if count < 10:
-                st.warning("内容还太少，再补充一些再提交。")
-                return
-            run = store.start_or_resume_run(
-                session["study_id"],
-                session["participant_id"],
-                phase,
-                task_id,
-                scenario_title=title,
+        T.notice("这一步没有 AI 提示，请独立完成。研究者只看你的真实想法。", good=True)
+
+    with right:
+        if module == "chain":
+            answer = _render_logic_chain_editor(f"{phase}_chain", f"{phase}_chain", initial)
+        else:
+            st.markdown(
+                '<div class="editor-head"><span class="lbl">你的回答</span>'
+                '<span class="sl-muted">按自己的节奏写</span></div>',
+                unsafe_allow_html=True,
             )
-            store.save_response(run.id, "final_answer", answer, duration_seconds=None)
-            store.log_event(run.id, f"{phase}.submit", "phase_submit", metadata={"chars": count})
-            store.complete_run(run.id)
+            answer = st.text_area(
+                item["title"],
+                key=f"answer_{phase}_{module}",
+                **({"value": initial} if f"answer_{phase}_{module}" not in st.session_state else {}),
+                height=item["height"],
+                placeholder=item["placeholder"],
+                label_visibility="collapsed",
+            )
+        count = _char_count(answer)
+        if module != "chain":
+            st.markdown(
+                f'<div class="count-line"><span>已写 {count} 字</span>'
+                f'<span>建议至少 {item["min_chars"]} 字</span></div>',
+                unsafe_allow_html=True,
+            )
+        _track_draft(run.id, f"{phase}_{module}_final", answer)
+
+        label = "保存这一项，继续" if index + 1 < len(order) else "保存并完成这一阶段"
+        if st.button(label, type="primary", use_container_width=True, key=f"{phase}_next_{module}"):
+            if module == "chain":
+                nodes = _split_chain_text(answer)
+                if len(nodes) < 2:
+                    T.notice("因果链至少需要 2 个步骤，先补充完整再继续。")
+                    return
+            elif count < item["min_chars"]:
+                T.notice(f"再多写一点（至少 {item['min_chars']} 字）再继续。")
+                return
+            step_key = f"{phase}_{module}_final"
+            duration = max(0.0, time.time() - float(st.session_state.item_started or time.time()))
+            store.save_response(run.id, step_key, answer, duration_seconds=duration)
+            store.log_event(
+                run.id,
+                f"{phase}.item.{module}",
+                "item_submit",
+                step_key=module,
+                metadata={
+                    "phase": phase,
+                    "module": module,
+                    "duration_seconds": round(duration, 1),
+                    "order": index + 1,
+                },
+            )
+            if index + 1 < len(order):
+                st.session_state.item_index = index + 1
+                st.session_state.item_started = time.time()
+                st.rerun()
+                return
+            completed = store.complete_run(run.id)
+            store.log_event(
+                run.id,
+                f"{phase}.complete",
+                "stage_submit",
+                metadata={"phase": phase, "duration_seconds": round(
+                    max(0.0, time.time() - float(st.session_state.stage_started or time.time())), 1
+                )},
+            )
+            st.session_state[f"{phase}_completed_at"] = completed.completed_at
             st.session_state.stage = next_stage
+            _goto_stage_start(next_stage)
             st.rerun()
 
 
@@ -347,14 +647,14 @@ def render_pretest() -> None:
         "前测：先看看你现在的想法",
         "独立完成，不需要 AI 帮助。这一步帮助研究者了解你的起点。",
     )
-    _single_shot(
+    _multi_shot(
         phase="pretest",
+        kicker="前测",
         title="苹果切开后为什么会变色？",
         scenario_text=PRETEST_SCENARIO,
-        prompt=PRETEST_PROMPT,
-        task_id=PRETEST_TASK,
-        next_stage="training",
         figure=art.apple_scene(),
+        next_stage="training",
+        task_id=PRETEST_TASK,
     )
 
 
@@ -364,14 +664,14 @@ def render_posttest() -> None:
         "迁移后测：换一个情境试试",
         "这次没有 AI 提示。看看你能不能把学到的方法用到新问题上。",
     )
-    _single_shot(
+    _multi_shot(
         phase="posttest",
+        kicker="迁移后测",
         title="铁钉为什么会生锈？",
         scenario_text=POSTTEST_SCENARIO,
-        prompt=POSTTEST_PROMPT,
-        task_id=POSTTEST_TASK,
-        next_stage="done",
         figure=art.rust_scene(),
+        next_stage="done",
+        task_id=POSTTEST_TASK,
     )
 
 
@@ -678,6 +978,18 @@ def render_training() -> None:
     widget_key = f"answer_{module}_{run_id}"
     # 公平性：逻辑链编辑器是基础作答方式，两组都开放；只有“提示”是实验操纵。
     is_chain = module == "logic"
+    if store is not None:
+        marker = (run_id, index)
+        if marker not in st.session_state.stage_logged:
+            store.log_event(
+                run_id,
+                f"{module}.stage_enter",
+                "stage_enter",
+                step_key=module,
+                metadata={"module": module, "index": index, "at": time.time()},
+            )
+            st.session_state.stage_logged.add(marker)
+            st.session_state.stage_started = time.time()
 
     left, right = st.columns([0.86, 1.14], gap="large")
     with left:
@@ -715,16 +1027,20 @@ def render_training() -> None:
                 if chain:
                     combined.append("因果链：" + chain)
                 T.prior_box("你前面的思考（可回看）", "\n".join(combined))
-        st.markdown(
-            '<div class="wl-note">没有标准答案。先写下自己的理解，再考虑是否求助。</div>',
-            unsafe_allow_html=True,
+        note = (
+            "没有标准答案。先写下自己的理解，卡住时再点提示。"
+            if ai
+            else "没有标准答案。先写下自己的理解，独立完成这一阶段。"
         )
+        st.markdown(f'<div class="wl-note">{T.esc(note)}</div>', unsafe_allow_html=True)
 
     with right:
         with st.container(border=True):
             answer = _render_stage_editor(stage, widget_key, ai)
         count = _char_count(answer)
         chain_problem = is_chain and bool(_chain_errors(_split_chain_text(answer)))
+        if store is not None and not is_chain:
+            _track_draft(run_id, f"{module}_final", answer)
 
         payload = _hint_payload(module)
         if ai and payload:
@@ -739,10 +1055,17 @@ def render_training() -> None:
                     help="根据你现在的作答，找出一处最值得先动的困难",
                 )
             with col_b:
+                no_stuck = not payload or str(payload.get("code", "NONE")) == "NONE"
                 more = st.button(
                     "再给一点提示", use_container_width=True, key=f"more_{module}",
-                    disabled=not payload,
-                    help="在同一个困难上再具体一点" if payload else "先点“看看我卡在哪里”",
+                    disabled=not payload or no_stuck,
+                    help=(
+                        "先点“看看我卡在哪里”"
+                        if not payload
+                        else "当前没有检测到明显卡点，可以直接提交，或再补充一点想法"
+                        if no_stuck
+                        else "在同一个困难上再具体一点"
+                    ),
                 )
             with col_c:
                 submit = st.button(
@@ -849,14 +1172,15 @@ def _next_stage(
     store: ResearchStore | None,
     index: int,
 ) -> None:
+    duration = max(0.0, time.time() - float(st.session_state.get("stage_started") or time.time()))
     if store is not None:
-        store.save_response(run_id, f"{module}_final", answer)
+        store.save_response(run_id, f"{module}_final", answer, duration_seconds=duration)
         store.log_event(
             run_id,
             f"{module}.stage_submit",
             "stage_submit",
             step_key=module,
-            metadata={"module": module},
+            metadata={"module": module, "duration_seconds": round(duration, 1)},
         )
     st.session_state.hint.pop(module, None)
     if st.session_state.mode == "demo":
@@ -869,7 +1193,14 @@ def _next_stage(
         st.rerun()
         return
     store.complete_run(run_id)
+    store.log_event(
+        run_id,
+        "training.complete",
+        "stage_submit",
+        metadata={"phase": "training", "stages": len(STAGES)},
+    )
     st.session_state.stage = "posttest"
+    _goto_stage_start("posttest")
     st.rerun()
 
 
@@ -909,20 +1240,267 @@ def _render_demo_summary() -> None:
     st.caption("想以研究参与者身份体验？请返回首页，用研究者发放的编号进入。")
 
 
+def _ensure_package() -> dict | None:
+    """完成页只生成一次快照，重复刷新不会改动已交卷内容。"""
+
+    cached = st.session_state.get("package")
+    if cached:
+        return cached
+    session = st.session_state.get("session") or {}
+    if not session:
+        return None
+    store = _store()
+    try:
+        study = store.get_study(session["study_id"])
+        participant = store.get_participant(session["participant_id"])
+    except Exception:  # noqa: BLE001
+        return None
+
+    # 已交卷的参与者：永远返回同一份快照与字节，换设备/刷新/补发都不重算。
+    existing = None
+    try:
+        existing = store.submission_for_participant(participant.id)
+    except Exception:  # noqa: BLE001
+        existing = None
+    if existing is not None:
+        try:
+            payload = json.loads(existing.payload_json)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            st.session_state.package = payload
+            st.session_state.package_name = package_filename(
+                study,
+                participant,
+                str((payload.get("meta") or {}).get("completed_at", "")),
+                str((payload.get("meta") or {}).get("submission_id", "")),
+            )
+            return payload
+
+    payload = collect_submission(
+        store,
+        study,
+        participant,
+        session_id=str(session.get("session_token_hash", ""))[:12],
+        pretest_order=st.session_state.get("pretest_order") or None,
+        started_at=st.session_state.get("started_at") or "",
+        completed_at=st.session_state.get("posttest_completed_at") or "",
+    )
+    payload["meta"]["participant_code"] = participant.participant_code
+    submitted = uuid.uuid4().hex[:16]
+    payload = finalize_submission(payload, submission_id=submitted)
+    submission_id = payload["meta"]["submission_id"]
+    integrity = payload.get("integrity", {}).get("sha256", submission_id)
+    try:
+        store.save_submission(
+            submission_id=submission_id,
+            study_id=study.id,
+            participant_id=participant.id,
+            batch_id=participant.batch_id,
+            group_name=participant.group_name,
+            mode=participant.mode,
+            schema_version=payload["meta"]["schema_version"],
+            app_version=payload["meta"]["app_version"],
+            completed_at=payload["meta"]["completed_at"],
+            status="complete" if payload["validation"]["ok"] else "incomplete",
+            payload_sha256=integrity,
+            payload_json=package_text(payload),
+        )
+    except Exception:  # noqa: BLE001
+        # 已有快照且内容不同：以第一次交卷为准，绝不覆盖；学生拿到的仍是原文件。
+        try:
+            existing = store.submission_for_participant(participant.id)
+            if existing is not None:
+                original = json.loads(existing.payload_json)
+                if isinstance(original, dict):
+                    payload = original
+                    submission_id = str(payload["meta"]["submission_id"])
+        except Exception:  # noqa: BLE001 - 快照失败不阻止学生下载
+            pass
+    st.session_state.package = payload
+    st.session_state.package_name = package_filename(
+        study, participant, payload["meta"]["completed_at"], submission_id
+    )
+    return payload
+
+
+def _upload_package(url: str, payload: dict) -> tuple[bool, int, dict, str]:
+    body = package_text(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Participant": str(payload.get("meta", {}).get("participant_id", "")),
+        "X-Submission": str(payload.get("meta", {}).get("submission_id", "")),
+    }
+    token = os.getenv("CT_UPLOAD_TOKEN", "").strip()
+    if token:
+        headers[os.getenv("CT_UPLOAD_TOKEN_HEADER", "X-Upload-Token").strip() or "X-Upload-Token"] = token
+    request = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            raw = response.read().decode("utf-8", "replace")
+            try:
+                receipt = json.loads(raw) if raw else {}
+            except ValueError:
+                receipt = {"raw": raw[:500]}
+            return True, int(response.status), receipt if isinstance(receipt, dict) else {}, ""
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:300]
+        return False, int(error.code), {}, detail or str(error)
+    except Exception as error:  # noqa: BLE001 - 网络失败必须可解释且不丢数据
+        return False, 0, {}, str(error)[:300]
+
+
+def _mark_downloaded() -> None:
+    """每次点击下载都记一次，研究者可据此判断学生是否真正拿到文件。"""
+
+    payload = st.session_state.get("package") or {}
+    submission_id = (payload.get("meta") or {}).get("submission_id")
+    if not submission_id:
+        return
+    try:
+        _store().record_download(str(submission_id))
+    except Exception:  # noqa: BLE001 - 计数失败不影响下载
+        pass
+
+
+def _upload_url() -> str:
+    """上传地址：环境变量 > data/upload_endpoint.txt（双击收件服务时写入）> 研究配置。"""
+    env = os.getenv("CT_UPLOAD_URL", "").strip()
+    if env:
+        return env
+    endpoint = PROJECT_ROOT / "data" / "upload_endpoint.txt"
+    if endpoint.exists():
+        try:
+            text = endpoint.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            pass
+    study_id = (st.session_state.session or {}).get("study_id")
+    if study_id:
+        try:
+            return str((_store().get_study(study_id).config or {}).get("upload_url", "")).strip()
+        except Exception:  # noqa: BLE001
+            return ""
+    return ""
+
+
 def render_done() -> None:
     session = st.session_state.session or {}
     _topbar(3)
+    payload = _ensure_package()
     st.markdown(
         f'<div class="finish">{art.complete_scene()}'
-        '<div class="sl-kicker">研究完成</div>'
+        '<div class="sl-kicker">实验完成</div>'
         "<h1>全部完成，谢谢你的认真参与</h1>"
-        "<p>你的每次修改和提问都已记录。研究者会根据编号分析数据，"
-        "不会使用你的姓名。请把这个页面给研究者确认，或直接关闭浏览器。</p>"
-        f'<div class="meta">{T.code_chip(session.get("code", "-"), "参与者编号")}</div>'
+        "<p>你的思考过程已经保存。请下载数据文件并发给研究者；"
+        "文件里只有研究编号，没有姓名。</p>"
+        f'<div class="meta">{T.code_chip(session.get("code", "-"), "编号")}</div>'
         "</div>",
         unsafe_allow_html=True,
     )
-    st.caption("如果还想再练一遍，可以退出后重新进入；已经提交的数据不会被删除。")
+
+    if payload is None:
+        T.notice("数据文件生成失败。请把参与码告诉研究者，由研究者从本地记录中恢复。")
+        return
+
+    meta = payload["meta"]
+    errors = payload.get("validation", {}).get("errors") or []
+    timing = payload.get("timing", {}).get("total_seconds", 0)
+    minutes = max(0, round(int(timing or 0) / 60))
+    hints = len(payload.get("ai_interactions") or [])
+    revisions = len(payload.get("revision_history") or [])
+    cells = "".join(
+        f'<div class="data-card"><div class="k">{T.esc(label)}</div>'
+        f'<div class="v">{T.esc(value)}</div></div>'
+        for label, value in (
+            ("编号", str(meta.get("participant_id", ""))),
+            ("用时", f"{minutes} 分钟"),
+            ("提示次数", str(hints)),
+            ("修改记录", str(revisions)),
+        )
+    )
+    st.markdown(f'<div class="done-stats">{cells}</div>', unsafe_allow_html=True)
+
+    if errors:
+        T.notice("数据自检发现待补充项：" + "；".join(errors[:3]))
+    else:
+        st.markdown(
+            '<div class="ok-line">数据自检通过：前测、训练、后测与过程记录齐全。</div>',
+            unsafe_allow_html=True,
+        )
+
+    st.markdown('<div class="done-title">第一步：下载你的实验数据</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="wl-note done-note">下载后把文件发给研究者（微信 / 邮件 / 学习平台均可）。'
+        "文件名里已经带有你的研究编号。</div>",
+        unsafe_allow_html=True,
+    )
+    _dl_left, dl_mid, _dl_right = st.columns([1, 1.6, 1])
+    with dl_mid:
+        st.download_button(
+            "下载我的实验数据（JSON）",
+            data=package_text(payload),
+            file_name=st.session_state.get("package_name") or "experiment.json",
+            mime="application/json",
+            type="primary",
+            use_container_width=True,
+            key="download_package",
+            on_click=_mark_downloaded,
+        )
+
+    upload_url = _upload_url()
+    st.markdown('<div class="done-title">第二步：把数据交给研究者</div>', unsafe_allow_html=True)
+    if upload_url:
+        st.markdown(
+            '<div class="wl-note done-note">如果网络正常，也可以直接上传；上传失败不影响下载，'
+            "稍后仍可把文件发给研究者。</div>",
+            unsafe_allow_html=True,
+        )
+        _up_left, up_mid, _up_right = st.columns([1, 1.6, 1])
+        with up_mid:
+            if st.button("上传给研究者", key="upload_package", use_container_width=True):
+                ok, status, receipt, error = _upload_package(upload_url, payload)
+                submission_id = str(meta.get("submission_id", ""))
+                try:
+                    _store().record_upload_attempt(
+                        submission_id,
+                        ok=ok,
+                        http_status=status or None,
+                        receipt=receipt,
+                        error=error,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                st.session_state.upload_state = {
+                    "ok": ok,
+                    "status": status,
+                    "receipt": receipt,
+                    "error": error,
+                }
+        state = st.session_state.get("upload_state")
+        if state:
+            if state["ok"]:
+                receipt_id = str((state.get("receipt") or {}).get("receipt_id", ""))
+                st.success(f"上传成功（回执 {receipt_id or '已记录'}）。研究者已收到你的数据。")
+            else:
+                st.warning(
+                    "这次没有上传成功。请确认网络后重试，或者直接下载文件发给研究者；"
+                    "你的数据不会丢失。"
+                )
+                st.caption("如果反复失败，先下载上面的文件，再发给研究者即可。")
+    else:
+        st.markdown(
+            '<div class="wl-note done-note">研究者没有开启在线收集：请下载上面的 JSON 文件，'
+            "直接发给研究者即可。</div>",
+            unsafe_allow_html=True,
+        )
+
+    st.markdown(
+        '<div class="wl-note done-note" style="margin-top:14px">完成以上两步后可以关闭页面。'
+        "如果还想再练一遍，用同一个参与码重新进入即可；已提交的数据不会删除。</div>",
+        unsafe_allow_html=True,
+    )
 
 
 # --------------------------------------------------------------------------- #

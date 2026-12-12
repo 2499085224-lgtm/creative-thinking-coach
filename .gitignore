@@ -22,6 +22,22 @@ data/backups/
 logs/
 !data/.gitkeep
 
+# 学生采集运行时文件（编号/密钥/回收件，不提交）
+data/entry_pepper.txt
+data/upload_endpoint.txt
+data/inbox/
+data/upload_inbox/
+data/tmp_*
+data/P*_download*.json
+data/roster_*.csv
+data/*.err
+收到/
+回收/
+上传收件/
+tmp_*.py
+tmp_*.json
+tmp_*.txt
+
 # 日志与临时文件
 *.log
 *.tmp

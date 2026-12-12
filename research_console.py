@@ -1142,12 +1142,133 @@ def page_export() -> None:
 
 
 # --------------------------------------------------------------------------- #
+def page_roster() -> None:
+    """批量生成/导入参与编号：学生只凭参与码进入，组别在服务端判定。"""
+
+    from src.research import roster as roster_mod
+    from src.research.codes import load_or_create_pepper
+
+    _page_header(
+        "编号表",
+        "批量生成实验组与对照组的参与码，导出后逐个发给学生；学生输入参与码即自动归组。",
+    )
+    store = get_store()
+    study = _study()
+    if study is None:
+        st.info("先在「研究设置」里新建研究。")
+        return
+    try:
+        batches = store.list_batches(study.id)
+    except Exception:  # noqa: BLE001
+        batches = []
+    names = {b.label: b.id for b in batches}
+    if "roster_rows" not in st.session_state:
+        st.session_state.roster_rows = []
+
+    tab_generate, tab_import, tab_list = st.tabs(["批量生成", "导入名单", "参与者与导出"])
+    with tab_generate:
+        st.caption("建议先用小样本试运行；编号前缀相同、序号自动递增。参与码随机生成，不包含姓名。")
+        col1, col2, col3 = st.columns([2, 1, 1])
+        with col1:
+            batch_label = st.text_input("批次名称", value="第一轮", key="roster_batch_label")
+        with col2:
+            n_exp = st.number_input("实验组人数", min_value=0, max_value=500, value=10, step=1)
+        with col3:
+            n_ctrl = st.number_input("对照组人数", min_value=0, max_value=500, value=10, step=1)
+        col4, col5, col6 = st.columns(3)
+        with col4:
+            prefix = st.text_input("编号前缀", value="P", key="roster_prefix")
+        with col5:
+            start = st.number_input("起始序号", min_value=1, max_value=9999, value=1, step=1)
+        with col6:
+            mode = st.selectbox(
+                "数据模式", ["formal", "rehearsal"], format_func=lambda m: {"formal": "正式", "rehearsal": "演练"}.get(m, m)
+            )
+        if st.button("生成编号表", type="primary", key="roster_generate"):
+            try:
+                batch = names.get(batch_label) or store.create_batch(study.id, batch_label).id
+                rows = roster_mod.generate_rows(
+                    study_id=study.id,
+                    batch_id=batch,
+                    n_experiment=int(n_exp),
+                    n_control=int(n_ctrl),
+                    mode=mode,
+                    code_prefix=prefix.strip() or "P",
+                    start_index=int(start),
+                )
+                report = roster_mod.import_roster(
+                    store, rows, load_or_create_pepper(Path("data"))
+                )
+                st.session_state.roster_rows = [r.__dict__ for r in rows if r.entry_code]
+                st.success(f"已生成并登记 {len(report.created)} 个参与编号。")
+            except (roster_mod.RosterError, ResearchValidationError, Exception) as error:  # noqa: BLE001
+                st.error(f"生成失败：{error}")
+        rows_state = st.session_state.get("roster_rows") or []
+        if rows_state:
+            st.dataframe(
+                [
+                    {
+                        "参与码（发给学生）": r.get("entry_code", ""),
+                        "分析编号": r.get("participant_id", ""),
+                        "组别": _group_badge(r.get("group", "")),
+                        "批次": next((b.label for b in batches if b.id == r.get("batch_id")), batch_label),
+                    }
+                    for r in rows_state
+                ],
+                width="stretch",
+                height=300,
+            )
+            csv_text = "study_id,batch_id,participant_id,entry_code,group,mode,task_version\n" + "".join(
+                f"{r['study_id']},{r['batch_id']},{r['participant_id']},{r['entry_code']},"
+                f"{r['group']},{r['mode']},{r.get('task_version', 'v1')}\n"
+                for r in rows_state
+            )
+            _download("编号表.csv", csv_text, "text/csv")
+            st.warning("参与码等同登录凭证：只发给对应学生，不要公开张贴。")
+
+    with tab_import:
+        st.caption("已有编号（含参与码）的 CSV 可直接导入；重复编号会被逐行拒绝，不会覆盖原记录。")
+        uploaded = st.file_uploader("选择 CSV", type=["csv"], key="roster_upload")
+        if uploaded is not None and st.button("导入这份名单", key="roster_import"):
+            try:
+                rows = roster_mod.rows_from_dicts(roster_mod.read_roster_csv(uploaded))
+                report = roster_mod.import_roster(
+                    store, rows, load_or_create_pepper(Path("data"))
+                )
+                st.success(f"导入完成：新增 {len(report.created)}，跳过 {len(report.skipped)}。")
+                if report.skipped:
+                    st.dataframe(report.skipped, width="stretch", height=200)
+            except Exception as error:  # noqa: BLE001
+                st.error(f"导入失败：{error}")
+
+    with tab_list:
+        participants = store.list_participants(study.id)
+        st.caption(f"共 {len(participants)} 名参与者；参与码只以哈希保存，忘记后请重新生成。")
+        st.dataframe(
+            [
+                {
+                    "分析编号": p.participant_code,
+                    "组别": _group_badge(p.group_name),
+                    "模式": {"formal": "正式", "rehearsal": "演练", "demo": "演示"}.get(p.mode, p.mode),
+                    "参与码": "已生成" if p.entry_hash else "未生成",
+                    "创建时间": _fmt_time(p.created_at),
+                }
+                for p in participants
+            ],
+            width="stretch",
+            height=420,
+        )
+        st.caption("忘记参与码时，请重新生成一条新编号；不要修改已生成记录，避免破坏收件校验。")
+
+
+# --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
 PAGES = {
     "概览": page_overview,
     "研究设置": page_setup,
     "参与者": page_participants,
+    "编号表": page_roster,
     "训练记录": page_runs,
     "双评工作台": page_scoring,
     "AI 辅助评分": page_ai_scoring,

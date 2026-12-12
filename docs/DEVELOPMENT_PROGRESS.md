@@ -2,7 +2,7 @@
 
 > 本文件用于跨会话接续开发：每完成一个模块更新状态、测试结果与剩余任务。
 > 需求来源：`docs/DSH_DEVELOPMENT.md`；理论依据：`D:\大三上\院课题\研究设计产出\01_理论框架与三阶段AI支架库.md`、`02_人工双评分规准与文献精读汇总.md`。
-> 最近一次代码审查：`docs/CODE_REVIEW_2026-12-12.md`；验收报告：`docs/ACCEPTANCE_REPORT.md`。
+> 最近一次代码审查：`docs/CODE_REVIEW_2026-12-12.md`；研究版验收：`docs/ACCEPTANCE_REPORT.md`；学生单入口采集验收：`docs/STUDENT_COLLECTION_ACCEPTANCE.md`。
 
 ## 一、总体架构
 
@@ -30,6 +30,7 @@
 | M8 启动与文档 | ✅ 完成 | 手工冷启动 | 一键启动/停止、README、操作说明、数据字典、评分方案 |
 | M9 浏览器 E2E | ✅ 完成（合成数据） | 手工 | 学生端 P099 三阶段走通；研究者端各页可操作 |
 | M10 验收 | ✅ 初稿 | - | `docs/ACCEPTANCE_REPORT.md`，A–G 已逐项填写 |
+| M11 学生单入口采集 | ✅ 完成 | `tests/test_coach_app.py`、`test_research_*` | 免控制台发码、单页实验流程、每人 JSON、下载/可选上传、离线收件；见第七节 |
 
 ## 三、关键设计决策
 
@@ -44,7 +45,7 @@
 
 ## 四、测试与接续
 
-- 全量测试：`.venv-opencode\Scripts\python.exe -m unittest discover -s tests -t .`（当前 **528 tests OK**，约 60s；会打印大量 streamlit “missing ScriptRunContext” 噪音，非失败）。
+- 全量测试：`.venv-opencode\Scripts\python.exe -m unittest discover -s tests -t .`（当前 **572 tests OK**，约 63s；会打印大量 streamlit “missing ScriptRunContext” 噪音，非失败）。
 - 启动：`一键启动.bat`；停止：`停止应用.bat`。
 - 已知限制：
   - `.env` 已配置真实 `DEEPSEEK_API_KEY`（勿提交）；自动测试仍不联网，真实模型路径由模拟客户端覆盖，尚未在正式网络环境联调。
@@ -89,3 +90,36 @@
 - 截图：`docs/images/student-home.png`、`student-training.png`、`console-login.png`、`console-stats.png` 已换为新界面（1440×900/2048 宽，合成数据）。
 - 启动方式不变：`一键启动.bat`（学生端 8501，研究者端 8502）。
 - 仍需人工确认：初中生真实试用后的可读性反馈；正式研究前更换研究者口令与 `.env` 密钥。
+
+## 七、学生单入口采集（2026-12-12 晚，已实现并端到端验证）
+
+目标：研究者只发参与码，学生无需研究者控制台即完成前测、训练、迁移后测并交回一份完整 JSON。控制台保留但默认不启动。
+
+### 已完成
+
+- **编号**：`src/research/codes.py`（`K7Q2-M9X4` 格式、HMAC 防猜测、组别无泄漏）、`src/research/access.py`（登录/恢复/接管/退出）、`tools/make_roster.py`；`生成编号表.bat`、`导入编号表.bat`。名单支持 `participant_id` 或 `participant_code` 列。
+- **学生端**：`coach_app.py` 单入口；欢迎页输入参与码；前测 3 项→训练 3 阶段→迁移后测 3 项→完成页；进度自动保存、刷新/换设备恢复；同码并发提示接管；完成态不回退。对照组无提示按钮，训练模型调用为 0。
+- **数据文件**：`src/research/submission.py` 生成九块 JSON（meta/pretest/training/posttest/ai_interactions/difficulty_history/revision_history/timing/transfer），加 `integrity`（内容摘要，可离线复算）与 `validation`（下载前自检），文件名带研究/批次/编号/时间/提交号；`submitted_at` 取完成时间。
+- **下载与上传**：完成页一键下载，每次点击都记录 `download` 事件且字节快照不变；`tools/upload_server.py` 可选本机收件（token、2MB 上限、原子落盘、`receipts.csv`）；学生端从 `.env`/`data/upload_endpoint.txt`/研究配置读地址，失败不影响下载。
+- **离线收件**：`src/research/receiver.py` + `tools/research_receiver.py` + `检查回收文件.bat`：校验、按文件哈希去重、按提交号识别冲突（保留完整性可验证的文件）、名单外编号、缺交清单、CSV 清单与 zip（原件只读不改）。
+- **手机适配**：欢迎/完成页在 390×844 下双列指标卡、全宽按钮；顶栏阶段条在窄屏收起。
+
+### 关键修复（本轮真实缺陷）
+
+1. `integrity.sha256` 覆盖 `submission_id` 前/后不一致，导致下载文件自检失败 → 重排 `finalize()` 并新增 `content_hash`/`integrity_ok`。
+2. 完成页重复点击下载只记一次 → 改为每次触发都记录。
+3. 收件扫描把“同提交号不同内容”算作重复、有效份数虚高、名单外编号无提示 → 重写 `scan()`，新增 `accepted`/`unexpected`、按提交号分组与完整性优先。
+4. 收件名单只认 `participant_id` → 兼容 `participant_code`。
+5. 完成页统计卡无样式、下载按钮在桌面过宽 → `done-stats` 网格 + 居中按钮列。
+6. 8521 学生端误连默认库：应用读 `CREATIVE_THINKING_DB`，启动脚本参数需与该变量一致（验收记录）。
+
+### 测试与验收
+
+- 全量 `572 tests OK`；提交/收件/上传协议另有针对性测试（摘要复算、重复、冲突、401、名单外、篡改副本保留原件）。
+- 浏览器实测：P3001（实验组）九项走通、真实下载 JSON 并与库逐项比对；P002（对照组）无提示；1366×768 与 390×844 截图见 `docs/images/student-collection/`。
+- 报告：`docs/STUDENT_COLLECTION_ACCEPTANCE.md`（A–F 逐项与未验证事项）。
+
+### 仍需人工确认
+
+- 真机（iOS/Android 微信）与公网 HTTPS 上传未实测；正式研究前请用 1–2 名真实学生走一遍并检查下载文件。
+- 旧版 P001/P002 文件生成于摘要修复前，`integrity` 可能不可复算；正式数据请全部用当前版本采集。

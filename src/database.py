@@ -54,7 +54,7 @@ EVENT_TYPES = frozenset(
         "stage_complete",
     }
 )
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _ANALYSIS_TYPES = frozenset(
     {
         "question_initial",
@@ -217,6 +217,19 @@ def _validate_student_code(code: str) -> str:
 def _looks_like_real_name(code: str) -> bool:
     """简单判断：如果包含中文字符就提示不要填写姓名。"""
     return bool(re.search(r"[\u4e00-\u9fff]", code))
+
+
+def _add_missing_columns(
+    conn: sqlite3.Connection, table: str, columns: dict[str, str]
+) -> None:
+    """给旧库补列；已存在则跳过，保证迁移可重复执行。"""
+
+    existing = {
+        row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    for name, definition in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
 class TrainingDatabase:
@@ -589,6 +602,63 @@ class TrainingDatabase:
         );
         """
 
+        entry_ddl = """
+        CREATE TABLE IF NOT EXISTS participant_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            participant_id INTEGER NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            revoked_at TEXT,
+            FOREIGN KEY (participant_id) REFERENCES participants(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_participant_sessions_participant
+            ON participant_sessions(participant_id, revoked_at);
+
+        CREATE TABLE IF NOT EXISTS entry_attempts (
+            code_hash TEXT PRIMARY KEY,
+            failures INTEGER NOT NULL DEFAULT 0,
+            locked_until TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS submissions (
+            id TEXT PRIMARY KEY,
+            study_id TEXT NOT NULL,
+            participant_id INTEGER NOT NULL,
+            batch_id TEXT,
+            group_name TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            schema_version TEXT NOT NULL,
+            app_version TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            completed_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'completed',
+            payload_sha256 TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            download_count INTEGER NOT NULL DEFAULT 0,
+            last_downloaded_at TEXT,
+            UNIQUE (participant_id),
+            FOREIGN KEY (study_id) REFERENCES studies(id),
+            FOREIGN KEY (participant_id) REFERENCES participants(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_submissions_study
+            ON submissions(study_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS submission_uploads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            submission_id TEXT NOT NULL,
+            attempted_at TEXT NOT NULL,
+            ok INTEGER NOT NULL,
+            http_status INTEGER,
+            receipt_json TEXT NOT NULL DEFAULT '{}',
+            error TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (submission_id) REFERENCES submissions(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_submission_uploads_submission
+            ON submission_uploads(submission_id, id);
+        """
+
         with self._connect() as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS schema_migrations ("
@@ -648,6 +718,39 @@ class TrainingDatabase:
                 conn.execute(
                     "INSERT OR IGNORE INTO schema_migrations "
                     "(version, applied_at) VALUES (4, ?)",
+                    (_utc_now(),),
+                )
+            if 5 not in applied_versions:
+                # v5：学生单入口所需的参与码、会话锁、交卷快照与上传记录。
+                # 只加列/建表，不删除任何已有字段或数据。
+                conn.executescript(entry_ddl)
+                _add_missing_columns(
+                    conn,
+                    "studies",
+                    {"external_id": "TEXT"},
+                )
+                _add_missing_columns(
+                    conn,
+                    "participants",
+                    {
+                        "mode": "TEXT NOT NULL DEFAULT 'demo'",
+                        "task_version": "TEXT NOT NULL DEFAULT 'v1'",
+                        "entry_hash": "TEXT",
+                    },
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_studies_external_id "
+                    "ON studies(external_id) WHERE external_id IS NOT NULL "
+                    "AND external_id != ''"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_participants_entry_hash "
+                    "ON participants(entry_hash) WHERE entry_hash IS NOT NULL "
+                    "AND entry_hash != ''"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations "
+                    "(version, applied_at) VALUES (5, ?)",
                     (_utc_now(),),
                 )
 
