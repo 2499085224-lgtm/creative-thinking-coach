@@ -71,17 +71,36 @@ def _gate() -> bool:
         return True
     if st.session_state.get("rc_unlocked"):
         return True
-    st.markdown("<div style='height:8vh'></div>", unsafe_allow_html=True)
-    _, center, _ = st.columns([1, 1.2, 1])
+    _, center, _ = st.columns([1, 0.96, 1])
     with center:
-        T.hero("研究者登录", "本工作台含参与者编码与评分数据，仅限研究团队使用。", "研究者")
-        code = st.text_input("访问口令", type="password", key="rc_pass")
-        if st.button("进入工作台", type="primary", width="stretch"):
-            if code == required:
-                st.session_state.rc_unlocked = True
-                st.rerun()
-            else:
-                st.error("口令不正确。")
+        st.markdown("<div style='height:8vh'></div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown(
+                f'<div style="display:flex;justify-content:center;padding:10px 0 2px">'
+                f"{T.brand_block('研究者工作台', '研究管理与评分', 24)}</div>", unsafe_allow_html=True
+            )
+            st.markdown(
+                '<div class="login-kicker">RESEARCH CONSOLE</div>'
+                '<div class="login-title">研究者登录</div>'
+                '<div class="login-sub">本工作台包含参与者编码、作答与评分数据，仅限研究团队使用。</div>',
+                unsafe_allow_html=True,
+            )
+            with st.form("rc_login", border=False):
+                code = st.text_input(
+                    "访问口令", type="password", placeholder="请输入访问口令",
+                    label_visibility="collapsed", key="rc_pass",
+                )
+                if st.form_submit_button("进入工作台", type="primary", use_container_width=True):
+                    if code == required:
+                        st.session_state.rc_unlocked = True
+                        st.rerun()
+                    else:
+                        st.error("口令不正确。")
+        st.markdown(
+            '<div class="login-foot" style="text-align:center">口令由研究负责人设定；'
+            "演示环境默认口令见项目说明，正式研究请先修改。</div>",
+            unsafe_allow_html=True,
+        )
     return False
 
 
@@ -100,11 +119,9 @@ def _selected_study_id() -> str | None:
         st.session_state.rc_study = current
     labels = {v: k for k, v in options.items()}
     chosen = st.sidebar.selectbox(
-        "当前研究", options=list(labels.values()), index=list(labels).index(current)
+        "当前研究", options=list(labels.values()), index=list(labels).index(current),
+        label_visibility="collapsed",
     )
-    session_study = st.session_state.get("session", {}).get("study_id") if isinstance(st.session_state.get("session"), dict) else None
-    if session_study and session_study in options.values():
-        pass
     st.session_state.rc_study = options[chosen]
     return options[chosen]
 
@@ -124,7 +141,7 @@ def _download(name: str, text: str, mime: str) -> None:
         data=text.encode("utf-8-sig") if name.endswith(".csv") else text.encode("utf-8"),
         file_name=name,
         mime=mime,
-        width="stretch",
+        width="content",
     )
 
 
@@ -142,8 +159,15 @@ def _fmt_time(raw: str | None) -> str:
         return raw
 
 
-def _page_header(title: str, subtitle: str, kicker: str = "研究者") -> None:
-    T.hero(title, subtitle, kicker)
+def _page_header(title: str, subtitle: str, kicker: str = "研究者工作台") -> None:
+    meta = []
+    study = _study()
+    if study is not None:
+        status = {"active": "进行中", "recruiting": "招募中", "archived": "已归档"}.get(study.status, study.status)
+        meta.append(f'<span class="status-pill ok">{T.esc(status)} · {T.esc(study.title)}</span>')
+    if _passcode_required():
+        meta.append('<span class="status-pill">口令保护中</span>')
+    T.page_header(title, subtitle, eyebrow=kicker, meta_html="".join(meta))
 
 
 # --------------------------------------------------------------------------- #
@@ -159,17 +183,17 @@ def page_overview() -> None:
     stats = store.stats(study.id)
     T.stats(
         [
-            ("参与者", stats.participants),
-            ("实验组", stats.experiment),
-            ("对照组", stats.control),
-            ("已完成运行", stats.completed_runs),
-            ("总运行", stats.total_runs),
+            ("参与者", stats.participants, "已登记编码"),
+            ("实验组", stats.experiment, "有 AI 支架"),
+            ("对照组", stats.control, "无 AI 支架"),
+            ("已完成运行", stats.completed_runs, "至少有 1 个阶段完成"),
+            ("总运行", stats.total_runs, "含未完成"),
         ]
     )
     st.write("")
-    left, right = st.columns([1.2, 1])
+    left, right = st.columns([1.22, 1], gap="large")
     with left:
-        st.subheader("各阶段完成情况")
+        T.section_title("各阶段完成情况", "按研究阶段与分组统计")
         rows = []
         phase_order = {"pretest": 0, "training": 1, "posttest": 2}
         for phase, groups in sorted(
@@ -186,18 +210,31 @@ def page_overview() -> None:
         if rows:
             st.dataframe(rows, hide_index=True, width="stretch")
         else:
-            st.caption("还没有运行记录。")
+            T.empty_state("还没有运行记录", "参与者第一次进入任务后，这里会出现完成情况。")
     with right:
-        st.subheader("提示使用")
-        levels = stats.hint_levels or {}
+        T.section_title("提示使用", "训练阶段请求的提示条数")
+        levels = {
+            str(k): v for k, v in (stats.hint_levels or {}).items() if int(k) >= 1
+        }
         if levels:
-            st.bar_chart(
-                {"提示条数": {f"第 {k} 级": v for k, v in sorted(levels.items())}},
-                color="#2F6B4F",
+            chart_rows = [{"提示级别": f"{k} 级", "条数": v} for k, v in sorted(levels.items())]
+            st.vega_lite_chart(
+                chart_rows,
+                {
+                    "mark": {"type": "bar", "cornerRadiusEnd": 4, "color": T.PALETTE["brand"]},
+                    "encoding": {
+                        "x": {"field": "提示级别", "type": "ordinal", "axis": {"labelAngle": 0, "title": None}},
+                        "y": {"field": "条数", "type": "quantitative", "axis": {"title": None, "grid": True}},
+                        "tooltip": ["提示级别", "条数"],
+                    },
+                    "height": 190,
+                },
+                use_container_width=True,
             )
         else:
-            st.caption("训练阶段还没有学生请求提示。")
-    st.subheader("最近操作")
+            T.empty_state("暂无提示记录", "学生请求提示后，这里会显示各层级的使用量。")
+    st.write("")
+    T.section_title("最近操作", "研究者工作台的审计日志")
     entries = store.audit_entries(limit=12)
     if entries:
         st.dataframe(
@@ -229,7 +266,11 @@ def page_setup() -> None:
             desc = st.text_area("研究说明", value="前测 → 训练（实验组 AI 支架 / 对照组无 AI）→ 迁移后测。", height=70)
             c1, c2 = st.columns(2)
             with c1:
-                source = st.selectbox("训练支架来源", ["mock", "real"], index=0, help="mock 用于课堂演示与联调；real 调用真实模型并遵守分层策略。")
+                source = st.selectbox(
+                    "训练支架来源", ["mock", "real"], index=0,
+                    format_func=lambda v: {"mock": "模拟 AI（演示/联调）", "real": "真实模型（研究使用）"}[v],
+                    help="mock 用于课堂演示与联调；real 调用真实模型并遵守分层策略。",
+                )
             with c2:
                 mode = st.selectbox(
                     "分组规则",
@@ -253,7 +294,7 @@ def page_setup() -> None:
     st.divider()
     left, right = st.columns([1.1, 1])
     with left:
-        st.subheader("研究信息")
+        T.section_title("研究信息")
         with st.form("study_info"):
             title = st.text_input("名称", value=study.title)
             desc = st.text_area("说明", value=study.description, height=80)
@@ -272,7 +313,7 @@ def page_setup() -> None:
             st.rerun()
 
     with right:
-        st.subheader("支架与分组配置")
+        T.section_title("支架与分组配置")
         config = dict(study.config)
         source = st.selectbox(
             "训练支架来源",
@@ -298,7 +339,7 @@ def page_setup() -> None:
             st.rerun()
 
     st.divider()
-    st.subheader("批次")
+    T.section_title("批次")
     batches = store.list_batches(study.id)
     if batches:
         st.dataframe(
@@ -345,7 +386,7 @@ def page_participants() -> None:
 
     left, right = st.columns([1, 1.15])
     with left:
-        st.subheader("新增参与者")
+        T.section_title("新增参与者")
         with st.form("add_participant"):
             code = st.text_input("参与者编号", placeholder="如 S001", help="3–30 位字母、数字、下划线或连字符；建议统一编号规则。")
             group = st.selectbox(
@@ -376,7 +417,7 @@ def page_participants() -> None:
                 except (ResearchValidationError, ValueError) as exc:
                     st.error(str(exc))
 
-        st.subheader("批量导入")
+        T.section_title("批量导入")
         st.caption("每行一个编号，可带分组后缀：S001,experiment / S002,control。")
         with st.form("bulk_participants"):
             raw = st.text_area("编号列表", height=140, placeholder="S001\nS002,control\nS003,experiment")
@@ -388,7 +429,7 @@ def page_participants() -> None:
                     st.warning("未导入：" + "；".join(errors[:8]) + ("…" if len(errors) > 8 else ""))
 
     with right:
-        st.subheader("参与者列表")
+        T.section_title("参与者列表")
         filter_group = st.selectbox("筛选", ["全部", "experiment", "control", "unassigned"], format_func=lambda v: {"全部": "全部", "experiment": "实验组", "control": "对照组", "unassigned": "未分组"}[v])
         participants = store.list_participants(
             study.id, group_name=None if filter_group == "全部" else filter_group
@@ -491,7 +532,7 @@ def page_runs() -> None:
                 "参与者": summary.participant_code,
                 "分组": _group_badge(run.group_name),
                 "阶段": {"pretest": "前测", "training": "训练", "posttest": "后测"}.get(run.phase, run.phase),
-                "状态": {"completed": "已完成", "active": "进行中", "abandoned": "已放弃"}.get(run.status, run.status),
+                "状态": {"completed": "已完成", "in_progress": "进行中", "active": "进行中", "abandoned": "已放弃"}.get(run.status, run.status),
                 "作答": summary.response_count,
                 "提示": summary.hint_count,
                 "最高提示级": int(summary.highest_hint_level),
@@ -508,18 +549,33 @@ def page_runs() -> None:
     chosen = st.selectbox("查看详情", list(labels), key="run_detail")
     summary = labels[chosen]
     run = summary.run
-    st.subheader(f"{summary.participant_code} · {run.phase}")
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("分组", _group_badge(run.group_name))
-    m2.metric("状态", run.status)
-    m3.metric("作答条数", summary.response_count)
-    m4.metric("提示条数", summary.hint_count)
+    T.section_title(f"{summary.participant_code} · {run.phase}")
+    group_label = {"experiment": "实验组", "control": "对照组", "unassigned": "未分组"}.get(run.group_name, run.group_name)
+    status_label = {"completed": "已完成", "in_progress": "进行中", "active": "进行中", "abandoned": "已放弃"}.get(run.status, run.status)
+    st.markdown(
+        f'<div class="run-meta">{_group_badge(run.group_name)}'
+        f'<span>状态 <b>{T.esc(status_label)}</b></span>'
+        f'<span>作答 <b>{summary.response_count}</b> 条</span>'
+        f'<span>提示 <b>{summary.hint_count}</b> 条</span>'
+        f'<span>开始 <b>{_fmt_time(run.started_at)}</b></span>'
+        f'<span>完成 <b>{_fmt_time(run.completed_at)}</b></span></div>',
+        unsafe_allow_html=True,
+    )
     responses = store.responses_for(run.id)
-    for item in responses:
-        st.markdown(f"**{item.step_key}** · 第 {item.attempt_number} 次 · {_fmt_time(item.created_at)}")
-        st.write(item.answer_text or "（空）")
-        if item.duration_seconds:
-            st.caption(f"用时 {item.duration_seconds:.1f} 秒")
+    if responses:
+        for item in responses:
+            body = T.esc(item.answer_text or "（空）").replace("\n", "<br>")
+            st.markdown(
+                f'<div class="resp"><div class="meta">'
+                f'<span class="mono">{T.esc(item.step_key)}</span>'
+                f"<span>第 {item.attempt_number} 次</span>"
+                f"<span>{T.esc(_fmt_time(item.created_at))}</span>"
+                + (f"<span>用时 {item.duration_seconds:.1f} 秒</span>" if item.duration_seconds else "")
+                + f'</div><div class="body">{body}</div></div>',
+                unsafe_allow_html=True,
+            )
+    else:
+        st.caption("这次运行还没有作答记录。")
     hints = store.hints_for(run.id)
     if hints:
         st.markdown("**提示记录**")
@@ -594,7 +650,7 @@ def page_scoring() -> None:
     tab_grade, tab_arbitrate, tab_progress = st.tabs(["评分者", "仲裁", "双评进度"])
 
     with tab_grade:
-        c1, c2, c3 = st.columns([1.1, 1, 1])
+        c1, c2, c3 = st.columns([1.1, 1, 1], gap="medium")
         with c1:
             rubric_options = {rubric.name: rid for rid, rubric in RUBRICS.items()}
             rubric_name = st.selectbox("量规", list(rubric_options), key="grade_rubric")
@@ -606,7 +662,7 @@ def page_scoring() -> None:
             rater_id = st.text_input("评分者编号", value=existing[0] if existing else "R1", help="如 R1、R2，或研究助手的匿名编号。")
 
         queue = store.blind_queue(rubric_id, rater_id.strip(), phase=phase, limit=50)
-        st.caption(f"待评 {len(queue)} 份（只显示尚未评过的已完成样本；界面隐藏组别）。")
+        st.caption(f"待评 {len(queue)} 份 · 只显示尚未评过的已完成样本，界面不显示组别。")
         if not queue:
             st.success("这个量规暂时没有待评样本。")
         else:
@@ -617,49 +673,72 @@ def page_scoring() -> None:
             summary = labels[chosen]
             run = summary.run
             final = store.latest_response(run.id, "final_answer")
-            st.markdown(f"**任务情境**：{run.scenario_title}")
-            st.info(final.answer_text if final else "（没有找到最终答案）")
-            with st.expander("过程数据（评分时可参考，不显示组别）", expanded=False):
-                st.write(
-                    {
-                        "作答条数": summary.response_count,
-                        "提示条数": summary.hint_count,
-                        "最高提示级": int(summary.highest_hint_level),
-                    }
-                )
             rubric = store.get_rubric(rubric_id)
-            with st.form("grade_form"):
-                values: dict[str, float] = {}
-                details: dict[str, dict[str, Any]] = {}
-                for dimension in rubric.dimensions:
-                    help_text = " ".join(f"{a.score:g}·{a.label}" for a in dimension.anchors)
-                    default = float(dimension.min_score)
-                    values[dimension.key] = st.number_input(
-                        f"{dimension.name}（{dimension.min_score:g}–{dimension.max_score:g}）",
-                        min_value=float(dimension.min_score),
-                        max_value=float(dimension.max_score),
-                        value=default,
-                        step=1.0 if dimension.integer_only else 0.5,
-                        help=(dimension.description + ("　锚点：" + help_text if help_text else "")),
-                        key=f"score_{run.id}_{dimension.key}",
+            left, right = st.columns([1.12, 1], gap="large")
+            with left:
+                st.markdown(
+                    f'<div class="answer-pane"><div class="meta">'
+                    f'<span class="code-chip">样本 <b>{T.esc(run.id[:8])}</b></span>'
+                    f"<span>{T.esc(_fmt_time(run.completed_at))}</span></div>"
+                    f'<div class="q">任务情境 · {T.esc(run.scenario_title)}</div>'
+                    f'<div class="body">{T.esc(final.answer_text if final else "（没有找到最终答案）")}</div>'
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+                with st.expander("过程数据（评分参考，不含组别）", expanded=False):
+                    st.write(
+                        {
+                            "作答条数": summary.response_count,
+                            "提示条数": summary.hint_count,
+                            "最高提示级": int(summary.highest_hint_level),
+                        }
                     )
-                note = st.text_area("评分备注（可选）", height=60, key=f"note_{run.id}")
-                submitted = st.form_submit_button("保存评分", type="primary")
-            if submitted:
-                try:
-                    store.save_scores(
-                        run.id,
-                        rubric,
-                        values,
-                        rater_type="human",
-                        rater_id=rater_id.strip(),
-                        blind_group="human",
-                        notes=note.strip(),
-                    )
-                    st.success("评分已保存。感谢独立判断。")
-                    st.rerun()
-                except (ScoreValidationError, ResearchValidationError, ValueError) as exc:
-                    st.error(str(exc))
+                with st.expander("量规锚点", expanded=False):
+                    for dimension in rubric.dimensions:
+                        st.markdown(f"**{dimension.name}**")
+                        for anchor in dimension.anchors:
+                            st.caption(f"{anchor.score:g} 分 · {anchor.label}")
+            with right:
+                with st.container(border=True):
+                    st.markdown('<div class="score-head">评分量表</div>', unsafe_allow_html=True)
+                    with st.form("grade_form"):
+                        values: dict[str, float] = {}
+                        for dimension in rubric.dimensions:
+                            help_text = " ".join(f"{a.score:g}·{a.label}" for a in dimension.anchors)
+                            default: float | int = (
+                                int(dimension.min_score)
+                                if dimension.integer_only
+                                else float(dimension.min_score)
+                            )
+                            values[dimension.key] = st.number_input(
+                                f"{dimension.name}（{dimension.min_score:g}–{dimension.max_score:g}）",
+                                min_value=int(dimension.min_score) if dimension.integer_only else float(dimension.min_score),
+                                max_value=int(dimension.max_score) if dimension.integer_only else float(dimension.max_score),
+                                value=default,
+                                step=1 if dimension.integer_only else 0.5,
+                                format="%d" if dimension.integer_only else "%.1f",
+                                help=(dimension.description + ("　锚点：" + help_text if help_text else "")),
+                                key=f"score_{run.id}_{dimension.key}",
+                            )
+                        note = st.text_area("评分备注（可选）", height=60, key=f"note_{run.id}")
+                        submitted = st.form_submit_button(
+                            "保存评分", type="primary", use_container_width=True
+                        )
+                if submitted:
+                    try:
+                        store.save_scores(
+                            run.id,
+                            rubric,
+                            values,
+                            rater_type="human",
+                            rater_id=rater_id.strip(),
+                            blind_group="human",
+                            notes=note.strip(),
+                        )
+                        st.success("评分已保存。感谢独立判断。")
+                        st.rerun()
+                    except (ScoreValidationError, ResearchValidationError, ValueError) as exc:
+                        st.error(str(exc))
 
     with tab_arbitrate:
         rubric_id_arb = st.selectbox(
@@ -697,8 +776,14 @@ def page_scoring() -> None:
             rubric = store.get_rubric(rubric_id_arb)
             dim = rubric.dimension(item["dimension"])
             final = store.latest_response(item["run_id"], "final_answer")
-            st.markdown("**样本答案**")
-            st.info(final.answer_text if final else "（缺失）")
+            st.markdown(
+                f'<div class="answer-pane"><div class="meta">'
+                f'<span class="code-chip">样本 <b>{T.esc(item["participant_code"] or item["run_id"][:8])}</b></span>'
+                f'<span>维度 · {T.esc(dim.name)}</span>'
+                f'<span>{T.esc(item["rater_a"])} {T.esc(item["score_a"])} / {T.esc(item["rater_b"])} {T.esc(item["score_b"])}</span></div>'
+                f'<div class="body">{T.esc(final.answer_text if final else "（缺失）")}</div></div>',
+                unsafe_allow_html=True,
+            )
             with st.form("arbitrate_form"):
                 final_score = st.number_input(
                     "最终分",
@@ -731,7 +816,7 @@ def page_scoring() -> None:
 
 
 def _scoring_progress(store: ResearchStore, study_id: str) -> None:
-    st.subheader("双评完成度")
+    T.section_title("双评完成度")
     rows = []
     for phase in ("pretest", "posttest"):
         for rubric_id, rubric in RUBRICS.items():
@@ -761,7 +846,7 @@ def _scoring_progress(store: ResearchStore, study_id: str) -> None:
         st.dataframe(rows, hide_index=True, width="stretch")
     else:
         st.caption("还没有人工评分记录。")
-    st.subheader("AI 与人工一致性")
+    T.section_title("AI 与人工一致性")
     rubric_id = st.selectbox("量规", list(RUBRICS), format_func=lambda rid: RUBRICS[rid].name, key="agree_rubric")
     phase = st.selectbox("阶段", ["posttest", "pretest"], format_func=lambda v: {"posttest": "后测", "pretest": "前测"}[v], key="agree_phase")
     dims = [d.key for d in RUBRICS[rubric_id].dimensions]
@@ -833,7 +918,7 @@ def page_ai_scoring() -> None:
             st.warning("未完成：" + "；".join(failed))
 
     st.divider()
-    st.subheader("最近 AI 评分")
+    T.section_title("最近 AI 评分")
     rows = []
     for summary in runs[:50]:
         scores = [
@@ -888,20 +973,26 @@ def page_stats() -> None:
                 "对照组 M(SD)": f"{ctrl.get('mean', 0):.2f} ({ctrl.get('sd', 0):.2f})" if ctrl.get("n") else "—",
             }
         )
-    st.subheader("描述统计")
+    T.section_title("描述统计")
     st.dataframe(rows, hide_index=True, width="stretch")
 
     if phase == "posttest":
         tests = analysis.between_group_tests(store, study.id, phase, dimensions=dimensions, rubric_id=rubric_id)
-        st.subheader("组间比较（实验组 vs 对照组）")
+
+        def _f(value, digits=3):
+            if value is None:
+                return "—"
+            return f"{value:.{digits}f}"
+
+        T.section_title("组间比较（实验组 vs 对照组）")
         st.dataframe(
             [
                 {
                     "维度": names[dim],
-                    "t": tests[dim].get("t"),
-                    "df": tests[dim].get("df"),
-                    "p": tests[dim].get("p"),
-                    "Hedges' g": tests[dim].get("hedges_g"),
+                    "t": _f(tests[dim].get("t")),
+                    "df": _f(tests[dim].get("df"), 2),
+                    "p": _f(tests[dim].get("p"), 4),
+                    "Hedges' g": _f(tests[dim].get("hedges_g")),
                     "实验组 n": tests[dim].get("n_a"),
                     "对照组 n": tests[dim].get("n_b"),
                 }
@@ -912,7 +1003,7 @@ def page_stats() -> None:
         )
 
     gains = analysis.paired_gains(store, study.id, rubric_id=rubric_id)
-    st.subheader("前后测增益")
+    T.section_title("前后测增益")
     if gains:
         for group in ("experiment", "control"):
             values = [row for code, row in gains.items() if _group_of(store, study.id, code) == group]
@@ -928,15 +1019,37 @@ def page_stats() -> None:
     else:
         st.caption("需要同一参与者的前测与后测都有评分。")
 
-    st.subheader("图形")
+    T.section_title("图形", "按维度比较两组平均分")
     chart_rows = []
     for dim in dimensions:
         exp = desc["experiment"].get(dim, {})
         ctrl = desc["control"].get(dim, {})
-        if exp.get("n") or ctrl.get("n"):
-            chart_rows.append({"维度": names[dim], "实验组": exp.get("mean"), "对照组": ctrl.get("mean")})
+        if exp.get("mean") is not None:
+            chart_rows.append({"维度": names[dim], "分组": "实验组", "分值": exp.get("mean")})
+        if ctrl.get("mean") is not None:
+            chart_rows.append({"维度": names[dim], "分组": "对照组", "分值": ctrl.get("mean")})
     if chart_rows:
-        st.bar_chart(chart_rows, x="维度", y=["实验组", "对照组"], height=320)
+        st.vega_lite_chart(
+            chart_rows,
+            {
+                "mark": {"type": "bar", "cornerRadiusEnd": 3},
+                "encoding": {
+                    "x": {"field": "维度", "type": "nominal", "axis": {"labelAngle": 0, "title": None}},
+                    "y": {"field": "分值", "type": "quantitative", "axis": {"title": None}},
+                    "xOffset": {"field": "分组", "type": "nominal"},
+                    "color": {
+                        "field": "分组", "type": "nominal",
+                        "scale": {
+                            "domain": ["实验组", "对照组"],
+                            "range": [T.PALETTE["brand"], T.PALETTE["teal"]],
+                        },
+                        "legend": {"title": None, "orient": "top"},
+                    },
+                },
+                "height": 300,
+            },
+            use_container_width=True,
+        )
     else:
         st.caption("还没有可绘制的评分。")
 
@@ -956,22 +1069,34 @@ def page_export() -> None:
         return
     _page_header("导出与数据管理", "导出评分表、审计日志；备份原始数据库。", "数据")
     store = get_store()
-    st.subheader("长表导出（每行一次运行）")
+    T.section_title("长表导出（每行一次运行）")
     rows = store.export_rows(study.id)
     st.caption(
         f"共 {len(rows)} 行（参与者 × 阶段）。包含参与编号、分组、阶段完成情况、"
         "提示使用、双评分数与仲裁分、行为日志。"
     )
     if rows:
-        preview = rows[: min(8, len(rows))]
+        preview = [
+            {
+                "编号": r.get("participant_code"),
+                "分组": _group_badge(str(r.get("group") or "")),
+                "阶段": {"pretest": "前测", "training": "训练", "posttest": "迁移后测"}.get(str(r.get("phase")), r.get("phase")),
+                "任务": {"apple_browning": "苹果变褐", "iron_rusting": "铁钉生锈"}.get(str(r.get("task_id")), r.get("task_id")),
+                "状态": {"completed": "已完成", "in_progress": "进行中", "active": "进行中", "abandoned": "已放弃"}.get(str(r.get("status")), r.get("status")),
+                "开始": _fmt_time(r.get("started_at")),
+                "完成": _fmt_time(r.get("completed_at")),
+            }
+            for r in rows[: min(10, len(rows))]
+        ]
         st.dataframe(preview, hide_index=True, width="stretch")
+        st.caption("预览只展示常用字段；下载文件包含全部原始字段（含提示级、双评分、仲裁与日志）。")
         _download("scores_export.csv", store.rows_to_csv(rows), "text/csv")
         _download("scores_export.json", _write_json(rows), "application/json")
     else:
         st.info("还没有可导出的记录。")
 
     st.divider()
-    st.subheader("数据备份")
+    T.section_title("数据备份")
     db_path = _db_file()
     st.code(str(db_path), language=None)
     backup_dir = db_path.parent / "backups"
@@ -991,7 +1116,7 @@ def page_export() -> None:
         st.caption("还没有备份。")
 
     st.divider()
-    st.subheader("审计日志")
+    T.section_title("审计日志")
     entries = store.audit_entries(limit=300)
     if entries:
         st.dataframe(
@@ -1032,28 +1157,30 @@ PAGES = {
 
 
 def main() -> None:
-    st.set_page_config(page_title=PAGE_TITLE, page_icon="🔬", layout="wide")
-    T.inject_theme()
+    st.set_page_config(page_title=PAGE_TITLE, page_icon="🧠", layout="wide")
+    T.inject_theme("console")
     if not _gate():
         return
+    passcode = _passcode_required()
     with st.sidebar:
-        st.markdown("### 🔬 研究者工作台")
-        st.caption("仅用于研究管理，不对学生开放。")
-        st.divider()
-        page = st.radio("功能", list(PAGES), key="rc_page")
-        st.divider()
+        st.markdown(T.brand_block("研究者工作台", "研究管理与评分", 24), unsafe_allow_html=True)
+        st.markdown('<div class="rc-sec">工作台</div>', unsafe_allow_html=True)
+        page = st.radio("功能", list(PAGES), key="rc_page", label_visibility="collapsed")
+        st.markdown('<div class="rc-sec">当前研究</div>', unsafe_allow_html=True)
         if _study_options():
             _selected_study_id()
         else:
-            st.caption("尚无研究。")
-        st.divider()
-        st.caption(
-            "数据库：" + str(_db_file().name) + "\n\n"
+            st.caption("尚无研究，请先创建。")
+        st.markdown(
+            '<div class="rc-foot">'
+            f"数据库 · {T.esc(_db_file().name)}<br>"
             + (
-                "口令保护已启用（正式研究请修改默认口令）"
-                if _passcode_required() == DEFAULT_PASSCODE
-                else ("已启用自定义口令保护" if _passcode_required() else "已关闭口令（仅限本机临时使用）")
+                "默认口令保护（正式研究请修改）"
+                if passcode == DEFAULT_PASSCODE
+                else ("已启用自定义口令" if passcode else "口令已关闭（仅限本机）")
             )
+            + "</div>",
+            unsafe_allow_html=True,
         )
     PAGES[page]()
 

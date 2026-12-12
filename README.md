@@ -6,9 +6,15 @@
 
 ## 界面预览
 
-| 学生端 | 研究者工作台 |
+| 学生端首页 | 研究者工作台 · 概览 |
 | --- | --- |
-| ![学生端](docs/images/student-home.png) | ![研究者工作台](docs/images/console-login.png) |
+| ![学生端首页](docs/images/student-home.png) | ![研究者工作台概览](docs/images/console-login.png) |
+
+| 训练页（分层支架） | 统计与评分 |
+| --- | --- |
+| ![训练页](docs/images/student-training.png) | ![统计](docs/images/console-stats.png) |
+
+界面采用暖白底、靛蓝主色与薄荷绿状态色，学生端 1440×900 下无需滚动即可看到「情境 + 作答 + 求助」。截图来自演示数据，不含真实学生信息。
 
 ## 一键启动（Windows）
 

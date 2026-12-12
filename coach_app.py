@@ -1,9 +1,11 @@
 """学生端：科学问题创造性思维训练。
 
-运行：streamlit run coach_app.py
+运行：streamlit run coach_app.py / start_student.bat
 - 演示模式：无需编号，三个训练阶段 + 模拟 AI 支架；
 - 研究模式：用研究者发放的参与者编号进入，按“前测 → 训练 → 迁移后测”推进，
   所有作答、提示与事件写入研究数据库。
+
+界面：顶部任务导航 + 左右双栏工作区（情境 / 作答），无固定侧栏。
 """
 
 from __future__ import annotations
@@ -12,7 +14,6 @@ import html
 import os
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 import streamlit as st
@@ -22,12 +23,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import get_settings  # noqa: E402
-from src.research.models import GROUP_LABELS  # noqa: E402
 from src.research.store import ResearchStore  # noqa: E402
 from src.research.textstats import analyze_concepts  # noqa: E402
 from src.scaffold.difficulties import code_label, level_label  # noqa: E402
 from src.scaffold.policy import PolicyState, PriorHint, answer_fingerprint  # noqa: E402
 from src.scaffold.service import ScaffoldService, build_scaffold_service  # noqa: E402
+from src.ui import illustrations as art  # noqa: E402
 from src.ui import theme as T  # noqa: E402
 from src.ui.content import (  # noqa: E402
     APP_NAME,
@@ -43,14 +44,15 @@ from src.ui.content import (  # noqa: E402
 
 st.set_page_config(
     page_title=f"{APP_NAME} · {APP_SUBTITLE}",
-    page_icon="🌱",
-    layout="centered",
-    initial_sidebar_state="expanded",
+    page_icon="🔬",
+    layout="wide",
+    initial_sidebar_state="collapsed",
 )
-T.inject_theme()
+T.inject_theme("student")
 SETTINGS = get_settings()
 
 STAGE_LABELS = [stage["label"] for stage in STAGES]
+PHASES = ["前测", "训练", "迁移后测"]
 
 MAX_CHAIN_NODES = 8
 MAX_CHAIN_NODE_CHARS = 200
@@ -89,11 +91,10 @@ def _init_state() -> None:
         "pretest_run": None,
         "posttest_run": None,
         "hint": {},               # module -> result dict
-        "attempts": {},           # module -> int
         "demo_stage": 0,
         "demo_prior": {},         # module -> list[(code, level, fingerprint)]
+        "demo_answers": {},       # module -> 已提交答案（跨阶段保留，便于回看）
         "stage_index": None,
-        "control_notice": None,
         "demo_done": False,
     }
     for key, value in defaults.items():
@@ -106,12 +107,11 @@ def _reset(keep: str | None = None) -> None:
             st.session_state.pop(key, None)
     for key in (
         "mode", "stage", "session", "training_run", "pretest_run", "posttest_run",
-        "hint", "attempts", "demo_stage", "demo_prior", "stage_index",
-        "control_notice", "demo_done",
+        "hint", "demo_stage", "demo_prior", "demo_answers", "stage_index", "demo_done",
     ):
         st.session_state.pop(key, None)
     # 文本输入框的 key 也一并清掉，避免下一轮看到上一轮内容
-    for key in [item for item in st.session_state if item.startswith("answer_")]:
+    for key in [item for item in st.session_state if item.startswith(("answer_", "ln_", "lt_"))]:
         st.session_state.pop(key, None)
     _init_state()
 
@@ -156,36 +156,6 @@ def _training_index(store: ResearchStore, run_id: str) -> int:
     return len(STAGES)
 
 
-# --------------------------------------------------------------------------- #
-# 侧栏
-# --------------------------------------------------------------------------- #
-def render_sidebar() -> None:
-    with st.sidebar:
-        st.markdown(f"### 🌱 {APP_NAME}")
-        st.caption(APP_SUBTITLE)
-        st.divider()
-        if st.session_state.mode == "demo":
-            st.markdown("**演示体验**")
-            st.caption("不会写入研究数据；AI 支架使用离线模拟，可完整体验流程。")
-        elif st.session_state.mode == "research":
-            session = st.session_state.session or {}
-            st.markdown(f"**参与者编号**：`{session.get('code', '-')}`")
-            st.caption("你的作答会以编号形式记录，用于研究分析，不含姓名。")
-            st.markdown("**已完成**")
-            store = _store()
-            done = [
-                label
-                for label, phase in (("前测", "pretest"), ("训练", "training"), ("迁移后测", "posttest"))
-                if _has_completed(store, session, phase)
-            ]
-            st.caption(" · ".join(done) if done else "尚未完成任何阶段")
-        st.divider()
-        st.caption("做题时可以先写关键词，再改成一两句完整的话。没有标准答案。")
-        if st.button("重新开始", use_container_width=True):
-            _reset()
-            st.rerun()
-
-
 def _has_completed(store: ResearchStore, session: dict, phase: str) -> bool:
     if not session:
         return False
@@ -196,55 +166,116 @@ def _has_completed(store: ResearchStore, session: dict, phase: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# 欢迎页
+# 顶部导航
 # --------------------------------------------------------------------------- #
-def render_welcome() -> None:
-    T.hero(APP_NAME, "把“看到现象”变成“说清道理、提出好问题”的一次练习。", "科学问题创造性思维训练")
-    T.card(
-        "<div class='scene-title'>这里会发生什么？</div>"
-        "<div class='scene-text'>你会围绕一个生活现象，分三步练习：先把想法铺开，"
-        "再把想法连成因果链，最后提出一个可以探究的问题。"
-        "遇到卡住时，系统会先给一点提示，尽量让你自己想出来。</div>",
-        soft=True,
+def _topbar(active_phase: int | None, *, show_phases: bool = True) -> None:
+    session = st.session_state.get("session") or {}
+    phase_html = T.phase_stepper(PHASES, active_phase) if show_phases and active_phase is not None else ""
+    left, middle, right, exit_col = st.columns([1.05, 1.55, 0.95, 0.45], vertical_alignment="center")
+    with left:
+        st.markdown(T.brand_block(size=26), unsafe_allow_html=True)
+    with middle:
+        st.markdown(phase_html or "", unsafe_allow_html=True)
+    with right:
+        if session.get("code"):
+            st.markdown(
+                f'<div style="text-align:right">{T.code_chip(session["code"])}</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                '<div style="text-align:right" class="sl-muted">演示体验 · 不记录研究数据</div>',
+                unsafe_allow_html=True,
+            )
+    with exit_col:
+        if st.button("退出", key="topbar_exit", type="tertiary", use_container_width=True):
+            _reset()
+            st.rerun()
+    st.markdown(
+        '<div style="border-bottom:1px solid #E5E7EB;margin:-2px 0 16px"></div>',
+        unsafe_allow_html=True,
     )
 
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("直接体验（约 8 分钟）", type="primary", use_container_width=True):
+
+# --------------------------------------------------------------------------- #
+# 欢迎页
+# --------------------------------------------------------------------------- #
+def _research_entry() -> None:
+    store = _store()
+    studies = [study for study in store.list_studies() if study.status != "archived"]
+    st.markdown(
+        '<div class="entry-title">参与者入口</div>'
+        '<div class="entry-sub">使用研究者发放的编号进入。编号只用于匹配前测与后测。</div>',
+        unsafe_allow_html=True,
+    )
+    if not studies:
+        T.notice("还没有已建立的研究。请研究者先在工作台创建研究并录入参与者编号。")
+        return
+    study = studies[0]
+    if len(studies) > 1:
+        options = {f"{item.title}（{item.id[:6]}）": item for item in studies}
+        study = options[st.selectbox("选择研究", list(options), key="welcome_study")]
+    code = st.text_input(
+        "参与者编号", placeholder="例如 P001", max_chars=30, key="welcome_code"
+    )
+    if st.button("进入研究", key="welcome_enter", use_container_width=True):
+        participant = store.find_participant(study.id, code.strip().upper())
+        if participant is None:
+            st.error("没有找到这个编号。请确认编号是否正确，或联系研究者。")
+            return
+        st.session_state.mode = "research"
+        st.session_state.session = {
+            "study_id": study.id,
+            "participant_id": participant.id,
+            "code": participant.participant_code,
+            "group": participant.group_name,
+        }
+        stage, _ = _resolve_stage(store, st.session_state.session)
+        st.session_state.stage = stage
+        st.rerun()
+
+
+def render_welcome() -> None:
+    left, right = st.columns([1.08, 0.92], gap="large", vertical_alignment="center")
+    with left:
+        st.markdown(f'<div style="margin-bottom:26px">{T.brand_block(size=30)}</div>', unsafe_allow_html=True)
+        st.markdown('<div class="wl-kicker">初中科学 · 探究思维训练</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="wl-title">把好奇心，<br>练成<em>科学思维</em></div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            '<div class="wl-desc">围绕一个生活现象，先把想法铺开，再连成因果链，'
+            "最后提出一个可以探究的问题。卡住时，思维助手只给一点点方向，"
+            "尽量让你自己想出来。</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            '<div class="wl-points">'
+            f'<span class="wl-point">{art.icon("nodes", 16)}先铺开想法</span>'
+            f'<span class="wl-point">{art.icon("list", 16)}再连成因果链</span>'
+            f'<span class="wl-point">{art.icon("search", 16)}最后提出好问题</span>'
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        if st.button("直接体验（约 8 分钟）", type="primary", key="demo_start"):
             _reset()
             st.session_state.mode = "demo"
             st.session_state.stage = "training"
             st.session_state.training_run = "demo"
             st.rerun()
-    with col2:
-        st.caption("研究参与者请使用研究者发放的编号进入。")
-
-    with st.expander("我是研究参与者"):
-        store = _store()
-        studies = [study for study in store.list_studies() if study.status != "archived"]
-        if not studies:
-            T.notice("还没有已建立的研究。请研究者先在研究端创建研究并录入参与者编号。")
-            return
-        options = {f"{study.title}（{study.id[:6]}）": study for study in studies}
-        chosen = st.selectbox("选择研究", list(options))
-        code = st.text_input("参与者编号", placeholder="例如 P001", max_chars=30)
-        if st.button("进入研究", use_container_width=True):
-            study = options[chosen]
-            participant = store.find_participant(study.id, code)
-            if participant is None:
-                st.error("没有找到这个编号。请确认编号是否正确，或联系研究者。")
-                return
-            session = {
-                "study_id": study.id,
-                "participant_id": participant.id,
-                "code": participant.participant_code,
-                "group": participant.group_name,
-            }
-            st.session_state.mode = "research"
-            st.session_state.session = session
-            stage, _ = _resolve_stage(store, session)
-            st.session_state.stage = stage
-            st.rerun()
+        st.markdown(
+            '<div class="wl-note">演示体验使用模拟 AI 回复，不会写入研究数据库。</div>',
+            unsafe_allow_html=True,
+        )
+        with st.container(border=True):
+            _research_entry()
+    with right:
+        st.markdown(f'<div class="wl-scene">{art.welcome_scene()}</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="wl-note" style="text-align:center">你的作答只以编号形式保存，不含姓名。</div>',
+            unsafe_allow_html=True,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -258,6 +289,7 @@ def _single_shot(
     prompt: str,
     task_id: str,
     next_stage: str,
+    figure: str,
 ) -> None:
     session = st.session_state.session
     store = _store()
@@ -265,43 +297,56 @@ def _single_shot(
         st.error("会话已失效，请返回首页重新进入。")
         return
 
-    st.caption("这一步没有 AI 提示，请独立完成。")
-    T.scenario(title, scenario_text, tag="请先读一遍情境，再开始作答。")
-    answer = st.text_area(
-        "你的回答",
-        key=f"answer_{phase}",
-        height=260,
-        placeholder="可以分三小段写：概念、因果链、问题。",
-    )
-    count = _char_count(answer)
-    st.caption(f"已写 {count} 字。建议至少写 40 字，把三个部分都覆盖到。")
-
-    if st.button("提交并继续", type="primary", use_container_width=True):
-        if count < 10:
-            st.warning("内容还太少，再补充一些再提交。")
-            return
-        run = store.start_or_resume_run(
-            session["study_id"],
-            session["participant_id"],
-            phase,
-            task_id,
-            scenario_title=title,
+    left, right = st.columns([0.9, 1.1], gap="large")
+    with left:
+        T.scenario(
+            title,
+            scenario_text,
+            tag="请先读一遍情境，再开始作答",
+            figure=figure,
         )
-        store.save_response(run.id, "final_answer", answer, duration_seconds=None)
-        store.log_event(
-            run.id,
-            f"{phase}.submit",
-            "phase_submit",
-            metadata={"chars": count},
+        T.task_box(prompt, title="这一次要完成")
+        T.notice("这一步没有 AI 提示，请独立完成。研究者只看你的真实想法。", good=True)
+    with right:
+        st.markdown('<div class="editor-head"><span class="lbl">你的回答</span>'
+                    '<span class="sl-muted">大概 10 分钟</span></div>', unsafe_allow_html=True)
+        answer = st.text_area(
+            "你的回答",
+            key=f"answer_{phase}",
+            height=330,
+            placeholder="可以分三小段写：先写概念，再写因果链，最后写问题。",
+            label_visibility="collapsed",
         )
-        store.complete_run(run.id)
-        st.session_state.stage = next_stage
-        st.rerun()
+        count = _char_count(answer)
+        st.markdown(
+            f'<div class="count-line"><span>已写 {count} 字</span>'
+            "<span>建议至少 40 字，把三部分都写到</span></div>",
+            unsafe_allow_html=True,
+        )
+        if st.button("提交并继续", type="primary", use_container_width=True, key=f"submit_{phase}"):
+            if count < 10:
+                st.warning("内容还太少，再补充一些再提交。")
+                return
+            run = store.start_or_resume_run(
+                session["study_id"],
+                session["participant_id"],
+                phase,
+                task_id,
+                scenario_title=title,
+            )
+            store.save_response(run.id, "final_answer", answer, duration_seconds=None)
+            store.log_event(run.id, f"{phase}.submit", "phase_submit", metadata={"chars": count})
+            store.complete_run(run.id)
+            st.session_state.stage = next_stage
+            st.rerun()
 
 
 def render_pretest() -> None:
-    T.steps(["前测", "训练", "迁移后测"], 0)
-    T.hero("前测：先看看你现在的想法", "独立完成，不需要 AI 帮忙。这一步帮助研究者了解起点。", "前测")
+    _topbar(0)
+    T.hero(
+        "前测：先看看你现在的想法",
+        "独立完成，不需要 AI 帮助。这一步帮助研究者了解你的起点。",
+    )
     _single_shot(
         phase="pretest",
         title="苹果切开后为什么会变色？",
@@ -309,12 +354,16 @@ def render_pretest() -> None:
         prompt=PRETEST_PROMPT,
         task_id=PRETEST_TASK,
         next_stage="training",
+        figure=art.apple_scene(),
     )
 
 
 def render_posttest() -> None:
-    T.steps(["前测", "训练", "迁移后测"], 2)
-    T.hero("迁移后测：换一个情境试试", "这次没有 AI 提示。看看你能不能把方法用到新问题上。", "迁移后测")
+    _topbar(2)
+    T.hero(
+        "迁移后测：换一个情境试试",
+        "这次没有 AI 提示。看看你能不能把学到的方法用到新问题上。",
+    )
     _single_shot(
         phase="posttest",
         title="铁钉为什么会生锈？",
@@ -322,6 +371,7 @@ def render_posttest() -> None:
         prompt=POSTTEST_PROMPT,
         task_id=POSTTEST_TASK,
         next_stage="done",
+        figure=art.rust_scene(),
     )
 
 
@@ -370,33 +420,34 @@ def _training_run_id() -> str:
     return run.id
 
 
-def _show_hint(module: str) -> None:
-    payload = st.session_state.hint.get(module)
-    if not payload:
-        return
-    code = payload.get("code", "NONE")
-    level = int(payload.get("level", 0) or 0)
-    meta = "如果已有思路，可以先按自己的方式继续写" if level <= 0 else level_label(level)
-    if payload.get("duplicate"):
-        meta += "（同一回答重复求助，保持原层级）"
-    T.hint_card(
-        payload.get("message", ""),
-        level=level,
-        code_label=code_label(code) if code and code != "NONE" else "",
-        meta=meta,
-    )
+def _hint_payload(module: str) -> dict:
+    return st.session_state.hint.get(module) or {}
 
 
-def _split_chain_text(text):
+def _prior_text(module: str, run_id: str) -> str:
+    """读取已提交的上一阶段内容，只用于学生回看，不参与提示生成。"""
+
+    store = _store() if st.session_state.mode == "research" else None
+    if store is not None:
+        record = store.latest_response(run_id, f"{module}_final")
+        if record is not None:
+            return record.answer_text
+    demo_answers = st.session_state.get("demo_answers") or {}
+    if module in demo_answers:
+        return str(demo_answers[module])
+    return str(st.session_state.get(f"answer_{module}_{run_id}", ""))
+
+
+def _split_chain_text(text: str) -> list[str]:
     """按行拆分粘贴的逻辑链，去掉空行和行首尾空白；不补写任何内容。"""
     return [line.strip() for line in str(text).splitlines() if line.strip()]
 
 
-def _normalize_chain(nodes):
+def _normalize_chain(nodes) -> str:
     return "\n".join(node.strip() for node in nodes if node and node.strip())
 
 
-def _chain_state(key, initial_text=""):
+def _chain_state(key: str, initial_text: str = "") -> dict:
     state_key = f"chain_{key}"
     if state_key not in st.session_state:
         nodes = _split_chain_text(initial_text)
@@ -406,7 +457,7 @@ def _chain_state(key, initial_text=""):
     return st.session_state[state_key]
 
 
-def _chain_errors(nodes):
+def _chain_errors(nodes) -> list[str]:
     cleaned = [node.strip() for node in nodes if node and node.strip()]
     errors = []
     if len(cleaned) < 2:
@@ -420,63 +471,79 @@ def _chain_errors(nodes):
     return errors
 
 
-def _render_logic_chain_editor(module, key, initial_text=""):
+def _render_logic_chain_editor(module: str, key: str, initial_text: str = "") -> str:
     state = _chain_state(key, initial_text)
     gen = state["gen"]
     for i in range(len(state["nodes"])):
         widget_key = f"ln_{key}_{gen}_{i}"
         if widget_key in st.session_state:
             state["nodes"][i] = st.session_state[widget_key]
+
     st.markdown(
-        "<div class='lab-tip'>每个节点写一步，节点之间会自动用“↓”连接。"
+        '<div class="chain-hint">每个节点写一步，节点之间会自动用“↓”连接。'
         "只写你自己的推理，系统不会补写内容。</div>",
         unsafe_allow_html=True,
     )
 
     if state["mode"] == "nodes":
         for i, node in enumerate(state["nodes"]):
-            st.markdown(f"<div class='lab-chain-step'>节点 {i + 1}</div>", unsafe_allow_html=True)
-            cols = st.columns([0.72, 0.09, 0.09, 0.10])
-            state["nodes"][i] = cols[0].text_area(
-                f"节点 {i + 1}", value=node, key=f"ln_{key}_{gen}_{i}",
-                height=74, label_visibility="collapsed", placeholder="写一步…",
+            head = st.columns([1, 0.16, 0.16, 0.30], vertical_alignment="center")
+            head[0].markdown(
+                f'<div class="chain-badge">{art.icon("nodes", 13)} 节点 {i + 1}</div>',
+                unsafe_allow_html=True,
             )
-            if cols[1].button("↑", key=f"up_{key}_{gen}_{i}", disabled=(i == 0), help="上移"):
+            if head[1].button("↑", key=f"up_{key}_{gen}_{i}", disabled=(i == 0),
+                              help="上移", use_container_width=True):
                 state["nodes"][i - 1], state["nodes"][i] = state["nodes"][i], state["nodes"][i - 1]
                 state["gen"] += 1
                 st.rerun()
-            if cols[2].button("↓", key=f"down_{key}_{gen}_{i}",
-                              disabled=(i == len(state["nodes"]) - 1), help="下移"):
+            if head[2].button("↓", key=f"down_{key}_{gen}_{i}",
+                              disabled=(i == len(state["nodes"]) - 1), help="下移",
+                              use_container_width=True):
                 state["nodes"][i + 1], state["nodes"][i] = state["nodes"][i], state["nodes"][i + 1]
                 state["gen"] += 1
                 st.rerun()
-            if cols[3].button("删除", key=f"del_{key}_{gen}_{i}"):
+            if head[3].button("删除这一步", key=f"del_{key}_{gen}_{i}", use_container_width=True):
                 state["nodes"].pop(i)
                 if not state["nodes"]:
                     state["nodes"] = [""]
                 state["gen"] += 1
                 st.rerun()
+            state["nodes"][i] = st.text_area(
+                f"节点 {i + 1}", value=node, key=f"ln_{key}_{gen}_{i}",
+                height=76, label_visibility="collapsed", placeholder="写一步…",
+            )
             if i < len(state["nodes"]) - 1:
-                st.markdown("<div class='lab-chain-arrow'>↓</div>", unsafe_allow_html=True)
+                st.markdown(
+                    '<div class="chain-arrow"><span class="line"></span>↓<span class="line"></span></div>',
+                    unsafe_allow_html=True,
+                )
 
         add_col, text_col = st.columns(2)
         if add_col.button("＋ 添加节点", key=f"add_{key}_{gen}",
-                          disabled=len(state["nodes"]) >= MAX_CHAIN_NODES):
+                          disabled=len(state["nodes"]) >= MAX_CHAIN_NODES,
+                          use_container_width=True):
             state["nodes"].append("")
             state["gen"] += 1
             st.rerun()
-        if text_col.button("粘贴整链 / 文本模式", key=f"text_{key}_{gen}"):
+        if text_col.button("粘贴整链 / 文本模式", key=f"text_{key}_{gen}",
+                           use_container_width=True):
             state["mode"] = "text"
             state["gen"] += 1
             st.rerun()
     else:
         edited = st.text_area(
-            "整条逻辑链（每行一个节点）", value="\n".join(state["nodes"]), key=f"lt_{key}_{gen}",
-            height=180, help="每行写一步，保存时会按行拆成节点。",
+            "整条逻辑链（每行一个节点）", value="\n".join(state["nodes"]),
+            key=f"lt_{key}_{gen}", height=190,
+            help="每行写一步，保存时会按行拆成节点。",
         )
-        st.caption(f"当前 {len(_split_chain_text(edited))} 个节点，整链 {len(edited)} 字。")
+        st.markdown(
+            f'<div class="count-line"><span>当前 {len(_split_chain_text(edited))} 个节点</span>'
+            f"<span>整链 {len(edited)} 字</span></div>",
+            unsafe_allow_html=True,
+        )
         cols = st.columns(2)
-        if cols[0].button("按行拆分为节点", key=f"parse_{key}_{gen}"):
+        if cols[0].button("按行拆分为节点", key=f"parse_{key}_{gen}", use_container_width=True):
             parsed = _split_chain_text(edited)
             if len(parsed) > MAX_CHAIN_NODES:
                 st.warning(f"最多 {MAX_CHAIN_NODES} 个节点。")
@@ -485,7 +552,7 @@ def _render_logic_chain_editor(module, key, initial_text=""):
                 state["mode"] = "nodes"
                 state["gen"] += 1
                 st.rerun()
-        if cols[1].button("返回节点编辑", key=f"back_{key}_{gen}"):
+        if cols[1].button("返回节点编辑", key=f"back_{key}_{gen}", use_container_width=True):
             state["nodes"] = _split_chain_text(edited) or [""]
             state["mode"] = "nodes"
             state["gen"] += 1
@@ -494,17 +561,85 @@ def _render_logic_chain_editor(module, key, initial_text=""):
     nodes = [node.strip() for node in state["nodes"] if node and node.strip()]
     if nodes:
         preview = "\n".join(("" if i == 0 else "↓\n") + node for i, node in enumerate(nodes))
-        st.markdown("<div class='lab-label'>规范化预览（提交时按这个顺序保存）</div>", unsafe_allow_html=True)
+        st.markdown('<div class="chain-hint" style="margin-top:4px">规范化预览（提交时按这个顺序保存）</div>',
+                    unsafe_allow_html=True)
         st.markdown(
-            f"<div class='lab-chain-preview'>{html.escape(preview).replace(chr(10), '<br>')}</div>",
+            f'<div class="chain-preview">{html.escape(preview).replace(chr(10), "<br>")}</div>',
             unsafe_allow_html=True,
         )
     errors = _chain_errors(state["nodes"])
     if errors:
-        st.caption("提交前还差一点：" + " ".join(errors))
+        st.markdown(f'<div class="count-line"><span>提交前还差一点：{" ".join(errors)}</span></div>',
+                    unsafe_allow_html=True)
     else:
-        st.caption(f"共 {len(nodes)} 个节点，整链 {len(_normalize_chain(nodes))} 字。")
+        st.markdown(
+            f'<div class="count-line"><span>共 {len(nodes)} 个节点</span>'
+            f"<span>整链 {len(_normalize_chain(nodes))} 字</span></div>",
+            unsafe_allow_html=True,
+        )
     return _normalize_chain(state["nodes"])
+
+
+def _show_hint(module: str) -> None:
+    payload = _hint_payload(module)
+    if not payload:
+        return
+    code = str(payload.get("code", "NONE"))
+    level = int(payload.get("level", 0) or 0)
+    observed, direction, next_step = T.split_feedback(str(payload.get("message", "")))
+    meta_parts = []
+    if code and code != "NONE":
+        meta_parts.append(code_label(code))
+    if level > 0:
+        meta_parts.append(level_label(level))
+    if payload.get("duplicate"):
+        meta_parts.append("与上次回答相同，保持原层级")
+    if payload.get("source"):
+        meta_parts.append("离线模拟" if payload.get("source") == "mock" else "AI 生成")
+    T.assistant_panel(
+        level=level,
+        observed=observed,
+        direction=direction,
+        next_step=next_step,
+        meta=" · ".join(meta_parts),
+    )
+
+
+def _render_stage_editor(stage: dict, widget_key: str, ai: bool) -> str:
+    module = stage["module"]
+    if module == "logic":
+        return _render_logic_chain_editor(module, widget_key)
+
+    st.markdown(
+        f'<div class="editor-head"><span class="lbl">写下你的想法</span>'
+        f'<span class="sl-muted">{stage["label"]}</span></div>',
+        unsafe_allow_html=True,
+    )
+    answer = st.text_area(
+        "写下你的想法",
+        key=widget_key,
+        height=250 if module == "concept" else 210,
+        placeholder=stage["placeholder"],
+        label_visibility="collapsed",
+    )
+    count = _char_count(answer)
+    st.markdown(
+        f'<div class="count-line"><span>已写 {count} 字</span>'
+        f'<span>建议至少 {stage["min_chars"]} 字</span></div>',
+        unsafe_allow_html=True,
+    )
+    if module == "concept" and count:
+        analysis = analyze_concepts(answer)
+        if analysis.concepts:
+            chips = "".join(
+                f'<span class="concept-chip">{T.esc(item)}</span>'
+                for item in analysis.concepts[:8]
+            )
+            more = len(analysis.concepts) - min(8, len(analysis.concepts))
+            if more > 0:
+                chips += f'<span class="concept-chip more">+{more}</span>'
+            st.markdown(f'<div class="concept-chips">{chips}</div>', unsafe_allow_html=True)
+    return answer
 
 
 def render_training() -> None:
@@ -513,19 +648,15 @@ def render_training() -> None:
         st.rerun()
 
     if st.session_state.mode == "demo":
-        T.steps(STAGE_LABELS, st.session_state.get("demo_stage", 0))
+        _topbar(None, show_phases=False)
+        index = int(st.session_state.get("demo_stage", 0))
+        store = None
+        run_id = "demo"
     else:
-        T.steps(["前测", "训练", "迁移后测"], 1)
-
-    store = _store() if st.session_state.mode == "research" else None
-    run_id = "demo"
-    if store is not None:
+        _topbar(1)
+        store = _store()
         run_id = st.session_state.training_run or _training_run_id()
         st.session_state.training_run = run_id
-
-    if st.session_state.mode == "demo":
-        index = int(st.session_state.get("demo_stage", 0))
-    else:
         if st.session_state.get("stage_index") is None:
             st.session_state.stage_index = _training_index(store, run_id)
         index = int(st.session_state.stage_index)
@@ -540,65 +671,112 @@ def render_training() -> None:
         _render_demo_summary()
         return
 
+    T.steps(STAGE_LABELS, index)
     stage = STAGES[index]
     module = stage["module"]
-    notice = st.session_state.get("control_notice")
-    if notice:
-        T.notice("已记录。对照一下：你的表达里，有没有一个具体的条件或原因还没有说清楚？")
-        st.session_state.control_notice = None
-    T.hero(stage["title"], "先自己写，卡住了再求助；提示会尽量只给一点点。", stage["label"])
-    T.scenario("情境：苹果切开后为什么会变色？", PRETEST_SCENARIO)
-
     ai = _is_ai_group()
     widget_key = f"answer_{module}_{run_id}"
-    is_chain = module == "logic" and ai
+    # 公平性：逻辑链编辑器是基础作答方式，两组都开放；只有“提示”是实验操纵。
+    is_chain = module == "logic"
 
-    st.markdown(f"**{stage['prompt']}**")
-    if is_chain:
-        answer = _render_logic_chain_editor(module, widget_key)
-    else:
-        answer = st.text_area(
-            "写下你的想法",
-            key=widget_key,
-            height=170,
-            placeholder=stage["placeholder"],
+    left, right = st.columns([0.86, 1.14], gap="large")
+    with left:
+        if module == "concept":
+            T.scenario(
+                "苹果切开后为什么会变色？",
+                PRETEST_SCENARIO,
+                tag="先把能想到的都写下来，不急着组织句子",
+                figure=art.apple_scene(),
+            )
+        else:
+            T.scenario(
+                "苹果切开后为什么会变色？",
+                PRETEST_SCENARIO,
+                tag="回到情境，检查你的推理有没有漏掉条件",
+            )
+        task_html = (
+            f'<div class="task-box"><div class="t">{T.esc(stage["label"])}</div>'
+            f'<div class="task-title">{T.esc(stage["title"])}</div>'
+            f'<div class="b">{T.esc(stage["prompt"])}</div></div>'
         )
-    count = _char_count(answer)
-    st.caption(f"已写 {count} 字（建议至少 {stage['min_chars']} 字）。")
-    if st.session_state.hint.get(module):
-        _show_hint(module)
+        st.markdown(task_html, unsafe_allow_html=True)
 
-    chain_problem = is_chain and bool(_chain_errors(_split_chain_text(answer)))
-    if ai:
-        col_a, col_b, col_c = st.columns([1.25, 1.15, 1])
-        with col_a:
-            ask = st.button("看看我卡在哪里", type="primary", use_container_width=True, key=f"ask_{module}")
-        with col_b:
-            more = st.button("再给一点提示", use_container_width=True, key=f"more_{module}")
-        with col_c:
-            submit = st.button("提交这一阶段", use_container_width=True, key=f"done_{module}")
-        if ask or more:
+        if module == "logic":
+            concepts = _prior_text("concept", run_id)
+            if concepts:
+                T.prior_box("你上一阶段写下的概念", concepts)
+        elif module == "question":
+            concepts = _prior_text("concept", run_id)
+            chain = _prior_text("logic", run_id)
+            if concepts or chain:
+                combined = []
+                if concepts:
+                    combined.append("概念：" + concepts)
+                if chain:
+                    combined.append("因果链：" + chain)
+                T.prior_box("你前面的思考（可回看）", "\n".join(combined))
+        st.markdown(
+            '<div class="wl-note">没有标准答案。先写下自己的理解，再考虑是否求助。</div>',
+            unsafe_allow_html=True,
+        )
+
+    with right:
+        with st.container(border=True):
+            answer = _render_stage_editor(stage, widget_key, ai)
+        count = _char_count(answer)
+        chain_problem = is_chain and bool(_chain_errors(_split_chain_text(answer)))
+
+        payload = _hint_payload(module)
+        if ai and payload:
+            _show_hint(module)
+
+        if ai:
+            st.markdown('<div style="height:2px"></div>', unsafe_allow_html=True)
+            col_a, col_b, col_c = st.columns([0.9, 0.95, 1.15])
+            with col_a:
+                ask = st.button(
+                    "看看我卡在哪里", use_container_width=True, key=f"ask_{module}",
+                    help="根据你现在的作答，找出一处最值得先动的困难",
+                )
+            with col_b:
+                more = st.button(
+                    "再给一点提示", use_container_width=True, key=f"more_{module}",
+                    disabled=not payload,
+                    help="在同一个困难上再具体一点" if payload else "先点“看看我卡在哪里”",
+                )
+            with col_c:
+                submit = st.button(
+                    "提交这一阶段", type="primary", use_container_width=True, key=f"done_{module}"
+                )
+            if ask or more:
+                if chain_problem:
+                    T.notice("先把逻辑链整理成至少 2 个非空节点，提示才看得准。")
+                    return
+                if count < stage["min_chars"]:
+                    T.notice(f"再多写一点（至少 {stage['min_chars']} 字），提示才看得准。")
+                    return
+                _assess_stage(
+                    module=module, answer=answer, run_id=run_id, stage=stage,
+                    request_more=more, store=store,
+                )
+        else:
+            submit = st.button(
+                "提交这一阶段", type="primary", use_container_width=True, key=f"done_{module}"
+            )
+            st.markdown(
+                '<div class="wl-note" style="margin-top:6px">独立完成，提交后进入下一步。'
+                "先把想法写清楚，比写得漂亮更重要。</div>",
+                unsafe_allow_html=True,
+            )
+
+        if submit:
             if chain_problem:
-                T.notice("先把逻辑链整理成至少 2 个非空节点，提示才看得准。")
+                T.notice("逻辑链至少需要 2 个非空节点，或检查是否超过节点数 / 字数上限。")
                 return
             if count < stage["min_chars"]:
-                T.notice(f"再多写一点（至少 {stage['min_chars']} 字），提示才看得准。")
+                T.notice(f"再多写一点（至少 {stage['min_chars']} 字）再提交。")
                 return
-            _assess_stage(
-                module=module, answer=answer, run_id=run_id, stage=stage,
-                request_more=more, store=store,
-            )
-    else:
-        submit = st.button("提交这一阶段", type="primary", use_container_width=True, key=f"done_{module}")
-
-    if submit:
-        if chain_problem:
-            T.notice("逻辑链至少需要 2 个非空节点，或检查是否超过节点数 / 字数上限。")
-            return
-        if count < stage["min_chars"]:
-            T.notice(f"再多写一点（至少 {stage['min_chars']} 字）再提交。")
-            return
-        _next_stage(answer=answer, module=module, run_id=run_id, store=store, index=index, control=not ai)
+            _next_stage(answer=answer, module=module, run_id=run_id, store=store, index=index)
 
 
 def _assess_stage(
@@ -670,7 +848,6 @@ def _next_stage(
     run_id: str,
     store: ResearchStore | None,
     index: int,
-    control: bool,
 ) -> None:
     if store is not None:
         store.save_response(run_id, f"{module}_final", answer)
@@ -682,9 +859,8 @@ def _next_stage(
             metadata={"module": module},
         )
     st.session_state.hint.pop(module, None)
-    if control:
-        st.session_state.control_notice = "pending"
     if st.session_state.mode == "demo":
+        st.session_state.setdefault("demo_answers", {})[module] = answer
         st.session_state["demo_stage"] = index + 1
         st.rerun()
         return
@@ -697,48 +873,56 @@ def _next_stage(
     st.rerun()
 
 
-def _render_demo_summary() -> None:
-    st.balloons()
-    T.hero("完成啦，你已经走完一轮思维训练", "从发散想法，到连成因果链，再到提出可探究的问题。", "训练完成")
-    concept_answer = st.session_state.get("answer_concept", "")
-    analysis = analyze_concepts(concept_answer)
-    T.stats(
-        [
-            ("写下的概念", len(analysis.concepts)),
-            ("覆盖角度", analysis.category_count),
-            ("完成的阶段", "3 / 3"),
-        ]
-    )
-    if analysis.concepts:
-        T.chips([f"{c}" for c in analysis.concepts[:10]])
-    T.card(
-        "<div class='scene-title'>接下来可以怎么练？</div>"
-        "<div class='scene-text'>换一个生活现象，再走一遍三步：先铺开概念，再连因果链，"
-        "最后提出一个能测量、能比较的问题。真正有用的不是记住答案，而是这套想问题的顺序。</div>",
-        soft=True,
-    )
-    if st.button("再体验一次", type="primary", use_container_width=True):
-        for key in [k for k in st.session_state if k.startswith("answer_")]:
-            st.session_state.pop(key, None)
-        st.session_state["demo_stage"] = 0
-        st.session_state.hint = {}
-        st.rerun()
-    st.caption("想以研究参与者身份体验？请返回首页，用研究者发放的编号进入。")
-
-
 # --------------------------------------------------------------------------- #
 # 结束页
 # --------------------------------------------------------------------------- #
+def _render_demo_summary() -> None:
+    concept_answer = st.session_state.get("demo_answers", {}).get("concept", "")
+    analysis = analyze_concepts(concept_answer)
+    st.markdown(
+        f'<div class="finish">{art.complete_scene()}'
+        '<div class="sl-kicker">训练完成</div>'
+        "<h1>你已经走完一轮思维训练</h1>"
+        "<p>从发散想法，到连成因果链，再到提出可探究的问题。"
+        "真正有用的不是记住答案，而是这套想问题的顺序。</p>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    if analysis.concepts:
+        pills = "".join(
+            f'<span class="chip">{T.esc(str(item))}</span>' for item in analysis.concepts[:10]
+        )
+        st.markdown(
+            f'<div class="recap"><div class="recap-t">这一轮你写下的概念</div>'
+            f'<div class="chips">{pills}</div></div>',
+            unsafe_allow_html=True,
+        )
+    col1, col2, col3 = st.columns([0.4, 0.6, 0.4])
+    with col2:
+        if st.button("再体验一次", type="primary", use_container_width=True, key="demo_again"):
+            for key in [k for k in st.session_state if k.startswith(("answer_", "ln_", "lt_"))]:
+                st.session_state.pop(key, None)
+            st.session_state["demo_stage"] = 0
+            st.session_state["demo_answers"] = {}
+            st.session_state.hint = {}
+            st.rerun()
+    st.caption("想以研究参与者身份体验？请返回首页，用研究者发放的编号进入。")
+
+
 def render_done() -> None:
     session = st.session_state.session or {}
-    st.balloons()
-    T.hero("全部完成，谢谢你的认真参与", "你的每次修改和提问都已记录。研究者会根据编号分析数据。", "研究完成")
-    T.card(
-        f"<div class='scene-title'>参与者编号：{session.get('code', '-')}</div>"
-        "<div class='scene-text'>请把这个页面给研究者确认，或直接关闭浏览器。"
-        "如果你还想再练一遍，可以点击侧栏的“重新开始”（不会删除已提交的数据）。</div>",
-        soft=True,
+    _topbar(3)
+    st.markdown(
+        f'<div class="finish">{art.complete_scene()}'
+        '<div class="sl-kicker">研究完成</div>'
+        "<h1>全部完成，谢谢你的认真参与</h1>"
+        "<p>你的每次修改和提问都已记录。研究者会根据编号分析数据，"
+        "不会使用你的姓名。请把这个页面给研究者确认，或直接关闭浏览器。</p>"
+        f'<div class="meta">{T.code_chip(session.get("code", "-"), "参与者编号")}</div>'
+        "</div>",
+        unsafe_allow_html=True,
     )
+    st.caption("如果还想再练一遍，可以退出后重新进入；已经提交的数据不会被删除。")
 
 
 # --------------------------------------------------------------------------- #
@@ -746,7 +930,6 @@ def render_done() -> None:
 # --------------------------------------------------------------------------- #
 def main() -> None:
     _init_state()
-    render_sidebar()
     stage = st.session_state.stage
 
     if stage == "welcome":
