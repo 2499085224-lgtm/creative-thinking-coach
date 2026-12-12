@@ -134,11 +134,23 @@ hr {{ border-color: var(--line); }}
 .stButton > button:focus:not(:active), .stFormSubmitButton > button:focus:not(:active) {{
   border-color: var(--brand); color: var(--brand-hover); box-shadow: 0 0 0 3px rgba(79,70,229,.12);
 }}
-.stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {{
+.stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"],
+.stFormSubmitButton > button[kind="primaryFormSubmit"],
+[data-testid="stBaseButton-primaryFormSubmit"] {{
   background: var(--brand); border-color: var(--brand); color: #fff;
   box-shadow: 0 6px 16px rgba(79,70,229,.22);
 }}
-.stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover {{
+.stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover,
+.stFormSubmitButton > button[kind="primaryFormSubmit"]:hover,
+[data-testid="stBaseButton-primaryFormSubmit"]:hover {{
+  background: var(--brand-hover); border-color: var(--brand-hover); color: #fff;
+}}
+/* 登录表单的提交键：部分 Streamlit 版本使用 primaryFormSubmit */
+[data-testid="stForm"] [data-testid="stBaseButton-primaryFormSubmit"] {{
+  background: var(--brand); border-color: var(--brand); color: #fff;
+  box-shadow: 0 6px 16px rgba(79,70,229,.22);
+}}
+[data-testid="stForm"] [data-testid="stBaseButton-primaryFormSubmit"]:hover {{
   background: var(--brand-hover); border-color: var(--brand-hover); color: #fff;
 }}
 .stButton > button[kind="tertiary"] {{ border-color: transparent; background: transparent; box-shadow: none; color: var(--muted); }}
