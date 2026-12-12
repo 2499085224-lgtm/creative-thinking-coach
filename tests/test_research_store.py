@@ -203,6 +203,13 @@ class StudyAndParticipantTest(StoreFixture):
             len(self.store.list_participants(self.study.id, batch_id=self.batch.id)), 1
         )
 
+    def test_find_participant_by_code(self) -> None:
+        found = self.store.find_participant(self.study.id, " p001 ")
+        self.assertIsNotNone(found)
+        self.assertEqual(found.id, self.alpha.id)
+        self.assertIsNone(self.store.find_participant(self.study.id, "P999"))
+        self.assertIsNone(self.store.find_participant(self.study.id, ""))
+
 
 class RunAndProcessDataTest(StoreFixture):
     def test_run_lifecycle_and_validation(self) -> None:

@@ -20,7 +20,7 @@ from src.scaffold.guards import truncate
 # 概念联想
 # ---------------------------------------------------------------------------
 
-_ITEM_SPLIT_RE = re.compile(r"[，,、；;。\n\r]+")
+_ITEM_SPLIT_RE = re.compile(r"[，,、；;。\n\r\s]+")
 _LEADING_MARK_RE = re.compile(
     r"^\s*(?:[（(]?\d{1,2}[)）.、]\s*|[①-⑳]\s*|[-*•·]\s*|第[一二三四五六七八九十]+[、.]?\s*)"
 )
@@ -321,18 +321,22 @@ def parse_chain(answer_text: str, *, steps: list[str] | None = None) -> ChainExt
 
     if steps is None:
         text = (answer_text or "").strip()
-        explicit_links = bool(_ARROW_RE.search(text) or _CAUSAL_SPLIT_RE.search(text))
-        if _ARROW_RE.search(text):
-            parts = _ARROW_RE.split(text)
-        elif _CAUSAL_SPLIT_RE.search(text):
-            parts = _CAUSAL_SPLIT_RE.split(text)
-        elif "，" in text or "," in text:
-            parts = re.split(r"[，,]", text)
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if len(lines) >= 2:
+            # 节点式 / 分行的逻辑链：每一行就是一个节点，保留学生自己排的顺序。
+            raw_steps = lines
+            explicit_links = True
         else:
-            parts = [text]
-        if len(parts) <= 1 and "\n" in text:
-            parts = text.splitlines()
-        raw_steps = parts
+            explicit_links = bool(_ARROW_RE.search(text) or _CAUSAL_SPLIT_RE.search(text))
+            if _ARROW_RE.search(text):
+                parts = _ARROW_RE.split(text)
+            elif _CAUSAL_SPLIT_RE.search(text):
+                parts = _CAUSAL_SPLIT_RE.split(text)
+            elif "，" in text or "," in text:
+                parts = re.split(r"[，,]", text)
+            else:
+                parts = [text]
+            raw_steps = parts
     else:
         raw_steps = list(steps)
         explicit_links = True
@@ -403,7 +407,7 @@ def _looks_connected(left: str, right: str) -> bool:
 # 科学问题
 # ---------------------------------------------------------------------------
 
-_WHY_START_RE = re.compile(r"^(为什么|为何|怎么会|咋|怎么这么|凭什么)")
+_WHY_START_RE = re.compile(r"(为什么|为何|怎么会|凭什么)")
 _VALUE_JUDGMENT_TERMS = ("有用", "重要", "好不好", "好吃", "应不应该", "值得", "有意思", "厉害")
 _QUESTION_HINTS = ("？", "?", "吗", "呢", "是否", "能否", "会不会", "是不是", "多少", "哪些", "如何", "怎样", "为什么")
 
@@ -659,13 +663,13 @@ def _question_findings(extraction: QuestionExtraction, answer_text: str = "") ->
     if not extraction.is_question:
         return ()
     quote = (truncate(answer_text, 36),) if answer_text.strip() else ()
-    if extraction.why_style and len(extraction.variables) == 0:
+    if extraction.why_style and extraction.relation_count == 0 and extraction.novelty_count == 0:
         findings.append(
             LocalFinding(
                 code="D3-1",
                 module="question",
                 evidence=quote,
-                detail="以“为什么”开头且没有可操作变量",
+                detail="停留在“为什么”式的追问，没有引入可比较或可操作的条件",
                 confidence=0.85,
             )
         )

@@ -18,6 +18,8 @@ htmlcov/
 data/*.db
 data/*.sqlite
 data/*.sqlite3
+data/backups/
+logs/
 !data/.gitkeep
 
 # 日志与临时文件

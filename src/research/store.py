@@ -492,6 +492,19 @@ class ResearchStore:
         with self._connect() as conn:
             return _row_to_participant(self._participant_or_raise(conn, participant_id))
 
+    def find_participant(self, study_id: str, participant_code: str) -> Participant | None:
+        """按编号查参与者（学生端登录用），不暴露内部主键。"""
+
+        code = (participant_code or "").strip().upper()
+        if not code:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM participants WHERE study_id = ? AND participant_code = ?",
+                (study_id, code),
+            ).fetchone()
+        return _row_to_participant(row) if row else None
+
     def assign_group(
         self,
         participant_id: int,

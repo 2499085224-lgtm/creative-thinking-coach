@@ -37,6 +37,11 @@ class ConceptDetectorTest(unittest.TestCase):
         result = extract_concepts("1. 温度，2. 湿度")
         self.assertEqual(result.concepts, ("温度", "湿度"))
 
+    def test_space_separated_list_is_split(self) -> None:
+        result = extract_concepts("氧气 温度 水分 氧化 颜色变化")
+        self.assertEqual(result.concept_count, 5)
+        self.assertEqual(codes("氧气 温度 水分 氧化 颜色变化", "concept"), [])
+
 
 class ChainDetectorTest(unittest.TestCase):
     def test_two_nodes_trigger_d2_1(self) -> None:
@@ -68,10 +73,21 @@ class ChainDetectorTest(unittest.TestCase):
         self.assertEqual(result.step_count, 3)
         self.assertTrue(result.explicit_links)
 
+    def test_multiline_chain_uses_one_node_per_line(self) -> None:
+        text = "苹果切开后多酚接触氧气。\n多酚被酶氧化成醌。\n醌聚合后变成褐色。\n低温减慢酶的反应。"
+        result = parse_chain(text)
+        self.assertEqual(result.step_count, 4)
+        self.assertTrue(result.explicit_links)
+        self.assertNotIn("D2-1", [f.code for f in detect("logic", text).findings])
+
 
 class QuestionDetectorTest(unittest.TestCase):
     def test_why_without_variables_triggers_d3_1(self) -> None:
         self.assertIn("D3-1", codes("为什么苹果会变色？", "question"))
+
+    def test_embedded_why_triggers_d3_1(self) -> None:
+        result = codes("苹果切开以后，为什么颜色会慢慢变褐色呢？", "question")
+        self.assertIn("D3-1", result)
 
     def test_value_judgment_triggers_d3_2(self) -> None:
         self.assertIn("D3-2", codes("苹果变色好不好吃？", "question"))
