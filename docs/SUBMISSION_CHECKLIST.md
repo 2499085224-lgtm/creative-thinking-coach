@@ -25,7 +25,7 @@
 ## 3. 依赖与配置示例
 
 - `requirements.txt`：streamlit / openai / python-dotenv，版本区间固定。
-- `.env.example`：`DEEPSEEK_API_KEY`、`DEEPSEEK_BASE_URL`、`DEEPSEEK_MODEL`、`RESEARCH_CONSOLE_ACCESS_CODE`、`CREATIVE_THINKING_DB`。
+- `.env.example`：`DEEPSEEK_API_KEY`、`DEEPSEEK_BASE_URL`、`DEEPSEEK_MODEL`、`RESEARCH_CONSOLE_PASSCODE`、`CREATIVE_THINKING_DB`。
 - 无密钥可离线运行；配置真实密钥后同一代码路径切换到真实模型，无需改代码。
 
 ## 4. 数据字典
@@ -72,7 +72,7 @@ python -m streamlit run research_console.py --server.port 8502
 ## 9. 仍需本人确认的事项
 
 1. 真实 `DEEPSEEK_API_KEY` 的小样本联调（模型输出质量、超时、费用）。
-2. 研究授权码更换（默认 `866530` 仅体验）。
+2. 研究口令更换（默认 `866530` 仅体验）。
 3. 评分者培训与 5–10 份合成样本试评。
 4. 2–3 名初中生的界面可用性小样本试用（非研究数据）。
 5. 伦理、监护人同意、数据保留期限与学校要求。

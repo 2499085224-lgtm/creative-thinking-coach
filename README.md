@@ -72,7 +72,7 @@
 ## 数据与安全
 
 - 数据库默认 `data/research.db`，可用环境变量 `CREATIVE_THINKING_DB` 指向其他文件（例如演练库）。
-- 匿名编号与密码分离；研究者工作台需要授权码（默认 `866530`，可在 `.env` 用 `RESEARCH_CONSOLE_ACCESS_CODE` 修改）。
+- 匿名编号与密码分离；研究者工作台需要口令（默认 `866530`，可在 `.env` 用 `RESEARCH_CONSOLE_PASSCODE` 修改）。
 - 服务端统一使用本地时区时间；所有时间戳为 ISO 8601。
 - 学生答案不进入日志；模型只接收任务所需的最小去标识文本；`DEEPSEEK_API_KEY` 只从环境变量或 `.env` 读取。
 - 备份位于 `data/backups/`，导出前可执行完整性检查。
@@ -84,7 +84,7 @@
 DEEPSEEK_API_KEY=你的密钥
 DEEPSEEK_BASE_URL=https://api.deepseek.com
 DEEPSEEK_MODEL=deepseek-v4-flash
-RESEARCH_CONSOLE_ACCESS_CODE=866530
+RESEARCH_CONSOLE_PASSCODE=866530
 ```
 
 没有 API Key 时：演示模式仍可完整体验（离线模板）；研究模式的实验组会显示“提示暂时没有生成成功”并记录失败事件，不会伪造提示。受控切换到真实服务只需在 `.env` 填入密钥并重启；代码路径不变。

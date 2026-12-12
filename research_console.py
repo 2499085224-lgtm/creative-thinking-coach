@@ -50,8 +50,17 @@ def get_store() -> ResearchStore:
     return _store(str(_db_file()))
 
 
+DEFAULT_PASSCODE = "866530"
+
+
 def _passcode_required() -> str:
-    return os.getenv("RESEARCH_CONSOLE_PASSCODE", "").strip()
+    """研究者口令：默认 866530，可用 RESEARCH_CONSOLE_PASSCODE 覆盖；显式设为空串可关闭。"""
+
+    for name in ("RESEARCH_CONSOLE_PASSCODE", "RESEARCH_CONSOLE_ACCESS_CODE"):
+        raw = os.getenv(name)
+        if raw is not None:
+            return raw.strip()
+    return DEFAULT_PASSCODE
 
 
 def _gate() -> bool:
@@ -162,7 +171,10 @@ def page_overview() -> None:
     with left:
         st.subheader("各阶段完成情况")
         rows = []
-        for phase, groups in sorted(stats.runs_by_phase.items()):
+        phase_order = {"pretest": 0, "training": 1, "posttest": 2}
+        for phase, groups in sorted(
+            stats.runs_by_phase.items(), key=lambda item: phase_order.get(item[0], 9)
+        ):
             rows.append(
                 {
                     "阶段": {"pretest": "前测", "training": "训练", "posttest": "后测"}.get(phase, phase),
@@ -181,6 +193,7 @@ def page_overview() -> None:
         if levels:
             st.bar_chart(
                 {"提示条数": {f"第 {k} 级": v for k, v in sorted(levels.items())}},
+                color="#2F6B4F",
             )
         else:
             st.caption("训练阶段还没有学生请求提示。")
@@ -943,9 +956,12 @@ def page_export() -> None:
         return
     _page_header("导出与数据管理", "导出评分表、审计日志；备份原始数据库。", "数据")
     store = get_store()
-    st.subheader("宽表导出（每行一名参与者）")
+    st.subheader("长表导出（每行一次运行）")
     rows = store.export_rows(study.id)
-    st.caption(f"共 {len(rows)} 行。包含参与编号、分组、阶段完成情况、提示使用、双评分数与仲裁分、行为日志。")
+    st.caption(
+        f"共 {len(rows)} 行（参与者 × 阶段）。包含参与编号、分组、阶段完成情况、"
+        "提示使用、双评分数与仲裁分、行为日志。"
+    )
     if rows:
         preview = rows[: min(8, len(rows))]
         st.dataframe(preview, hide_index=True, width="stretch")
@@ -1033,7 +1049,11 @@ def main() -> None:
         st.divider()
         st.caption(
             "数据库：" + str(_db_file().name) + "\n\n"
-            + ("已启用口令保护" if _passcode_required() else "未设置 RESEARCH_CONSOLE_PASSCODE，仅限本机使用")
+            + (
+                "口令保护已启用（正式研究请修改默认口令）"
+                if _passcode_required() == DEFAULT_PASSCODE
+                else ("已启用自定义口令保护" if _passcode_required() else "已关闭口令（仅限本机临时使用）")
+            )
         )
     PAGES[page]()
 

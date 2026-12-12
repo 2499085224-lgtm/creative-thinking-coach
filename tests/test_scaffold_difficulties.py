@@ -49,8 +49,8 @@ class DifficultyCatalogueTest(unittest.TestCase):
         self.assertTrue(is_valid_code("D2-1", "logic"))
 
     def test_level_labels(self) -> None:
-        self.assertTrue(level_label(1).startswith("Level 1"))
-        self.assertTrue(level_label(MAX_SCAFFOLD_LEVEL).startswith("Level 3"))
+        self.assertTrue(level_label(1).startswith("开放性启发"))
+        self.assertTrue(level_label(MAX_SCAFFOLD_LEVEL).startswith("结构性支架"))
 
 
 class FeedbackFrameTest(unittest.TestCase):

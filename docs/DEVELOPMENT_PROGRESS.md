@@ -47,7 +47,15 @@
 - 全量测试：`.venv-opencode\Scripts\python.exe -m unittest discover -s tests -t .`（当前 **528 tests OK**，约 60s；会打印大量 streamlit “missing ScriptRunContext” 噪音，非失败）。
 - 启动：`一键启动.bat`；停止：`停止应用.bat`。
 - 已知限制：
-  - 本机未配置真实 `DEEPSEEK_API_KEY`；真实模型路径仅由模拟客户端测试覆盖。
-  - 研究者授权码默认 `866530`，正式研究前必须通过 `RESEARCH_CONSOLE_ACCESS_CODE` 更换。
+  - `.env` 已配置真实 `DEEPSEEK_API_KEY`（勿提交）；自动测试仍不联网，真实模型路径由模拟客户端覆盖，尚未在正式网络环境联调。
+  - 研究者口令默认 `866530`，正式研究前必须通过 `RESEARCH_CONSOLE_PASSCODE` 更换。
   - 真实课堂并发（SQLite）未实测；建议每场 40 人以内并定期备份。
 - 下一步（人工确认项）：真实密钥小样本联调、评分者试评、初中生小样本试用的界面反馈。
+
+## 五、给 Codex 的审阅包（2026-12-12）
+
+- `docs/CODEX_REVIEW_PACK.docx`：图文说明（15 张真实截图，9 节，约 2.4 MB）；生成脚本 `scripts/build_codex_pack.py`。
+- `docs/CODEX_PROMPT.md`：可直接粘给 Codex 的审阅提示词（含路径、7 项检查、约束）。
+- `docs/CODEX_REVIEW_NOTES.md`：docx 的文字版，供无法解析 docx 时使用。
+- 截图源：`docs/images/showcase/`（17 张，1440×900）。
+- 生成环境：bundled Python + python-docx 1.2.0；本机无 LibreOffice/Word 导出能力，未做 PDF 视觉校验，只做了文本与结构检查。

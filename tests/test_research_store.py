@@ -454,6 +454,7 @@ class ExportAndAuditTest(StoreFixture):
         self.assertEqual(stats.total_runs, 1)
         self.assertEqual(stats.completed_runs, 1)
         self.assertEqual(stats.hint_levels, {1: 1})
+        self.assertEqual(stats.runs_by_phase, {"training": {"experiment": 1}})
 
         rows = self.store.export_rows(self.study.id)
         self.assertEqual(len(rows), 1)

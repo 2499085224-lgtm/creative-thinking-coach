@@ -1393,9 +1393,16 @@ class ResearchStore:
                 (study_id,),
             ).fetchall()
             groups = {row["group_name"]: int(row["count"]) for row in group_rows}
-            run_rows = conn.execute(
-                "SELECT phase, status, COUNT(*) AS count FROM research_runs "
-                "WHERE study_id = ? GROUP BY phase, status",
+            totals = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed "
+                "FROM research_runs WHERE study_id = ?",
+                (study_id,),
+            ).fetchone()
+            phase_rows = conn.execute(
+                "SELECT phase, group_name, COUNT(*) AS count FROM research_runs "
+                "WHERE study_id = ? AND status = 'completed' "
+                "GROUP BY phase, group_name",
                 (study_id,),
             ).fetchall()
             hint_rows = conn.execute(
@@ -1405,13 +1412,10 @@ class ResearchStore:
                 (study_id,),
             ).fetchall()
         by_phase: dict[str, dict[str, int]] = {}
-        total = 0
-        completed = 0
-        for row in run_rows:
-            by_phase.setdefault(row["phase"], {})[row["status"]] = int(row["count"])
-            total += int(row["count"])
-            if row["status"] == "completed":
-                completed += int(row["count"])
+        for row in phase_rows:
+            by_phase.setdefault(row["phase"], {})[row["group_name"]] = int(row["count"])
+        total = int(totals["total"] or 0) if totals else 0
+        completed = int(totals["completed"] or 0) if totals else 0
         return StudyStats(
             participants=sum(groups.values()),
             experiment=groups.get("experiment", 0),

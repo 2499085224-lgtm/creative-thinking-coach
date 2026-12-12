@@ -173,8 +173,12 @@ def render_sidebar() -> None:
             st.caption("你的作答会以编号形式记录，用于研究分析，不含姓名。")
             st.markdown("**已完成**")
             store = _store()
-            done = ["前测" if _has_completed(store, session, "pretest") else "—"]
-            st.caption(" · ".join(done))
+            done = [
+                label
+                for label, phase in (("前测", "pretest"), ("训练", "training"), ("迁移后测", "posttest"))
+                if _has_completed(store, session, phase)
+            ]
+            st.caption(" · ".join(done) if done else "尚未完成任何阶段")
         st.divider()
         st.caption("做题时可以先写关键词，再改成一两句完整的话。没有标准答案。")
         if st.button("重新开始", use_container_width=True):

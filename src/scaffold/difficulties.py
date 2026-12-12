@@ -216,7 +216,7 @@ def code_label(code: str) -> str:
 def level_label(level: int) -> str:
     return {
         0: "未启用",
-        1: "Level 1 开放性启发",
-        2: "Level 2 方向性引导",
-        3: "Level 3 结构性支架",
+        1: "开放性启发：先给方向，不直接说答案",
+        2: "方向性引导：指向需要补充的关键处",
+        3: "结构性支架：给可套用的句式或步骤",
     }.get(level, f"{_LII.format(level=level)}")
