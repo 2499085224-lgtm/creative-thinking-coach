@@ -20,6 +20,7 @@ data/*.sqlite
 data/*.sqlite3
 data/backups/
 logs/
+tools/cloudflared.exe
 !data/.gitkeep
 
 # 学生采集运行时文件（编号/密钥/回收件，不提交）
